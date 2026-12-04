@@ -1,0 +1,75 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+
+# Virtual environments & package managers
+.venv/
+venv/
+ENV/
+env/
+.uv/
+
+# Linters, type-checkers & test caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# Local point clouds, BIM binaries & large scan datasets
+sample/
+outputs/
+*.e57
+*.rcs
+*.rcp
+*.rvt
+*.rfa
+*.las
+*.laz
+*.pts
+*.ptx
+*.ply
+*.pcd
+*.ifc
+*.dxf
+
+# Pretrained S3DIS weights & model caches
+models/
+checkpoints/
+.cache/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Logs, temporary & scratch files
+*.log
+tmp/
+temp/
+scratch/
+*.tmp
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Unrelated root binary / reference documents
+/*.winmd
+/give me details spec to start with antigravity di.pdf

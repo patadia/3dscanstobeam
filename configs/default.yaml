@@ -1,0 +1,53 @@
+# Scan-to-BIM Pipeline Configuration
+# Tuned for survey-grade accuracy (+-2.0 cm) and 6-8 GB GPU VRAM (RTX 2060 6 GB safe defaults)
+
+ingest:
+  expected_units: "meters"
+  max_bbox_height_warn_m: 50.0
+  default_gray_fill: 0.5
+
+preprocess:
+  sor_nb_neighbors: 20
+  sor_std_ratio: 2.0
+  branch_a_voxel_m: 0.025
+  branch_b_voxel_m: 0.005
+  normal_radius_m: 0.05
+  normal_max_nn: 30
+  tangent_plane_k: 15
+  prefer_existing_e57_normals: true
+
+semantics:
+  primary_checkpoint: "point-transformer.s3dis-area5.open3d"
+  fallback_checkpoint: "randlanet.s3dis-area3.open3d"
+  tile_size_m: 4.0          # 4.0 m safe for 6 GB RTX 2060; set 6.0 m for >=8 GB GPUs
+  tile_overlap_m: 1.0
+  batch_size: 1
+
+geometry:
+  z_bin_size_m: 0.02
+  min_ceiling_height_m: 2.1
+  slab_trim_m: 0.08
+  wall_normal_nz_max: 0.25
+  slice_heights_m: [0.6, 1.3, 2.0]
+  slice_band_m: 0.30
+  ransac_dist_m: 0.015
+  ransac_min_points: 500
+  face_angle_tol_deg: 5.0
+  face_offset_tol_m: 0.03
+  opposing_dot_max: -0.98
+  thickness_range_m: [0.08, 0.45]
+  default_single_wall_thickness_m: 0.20
+  corner_snap_radius_m: 0.35
+
+openings:
+  wall_gather_half_width_m: 0.15
+  grid_res_m: 0.01
+  door_width_range_m: [0.70, 2.20]
+  door_height_range_m: [1.90, 2.45]
+  door_z_bot_max_m: 0.10
+  closed_recess_range_m: [0.02, 0.08]
+  closed_door_prob_min: 0.35
+  double_door_width_m: 1.30
+
+qa:
+  pass_within_2cm_pct: 90.0
