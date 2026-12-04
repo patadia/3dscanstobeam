@@ -36,7 +36,7 @@ Automated **Scan-to-BIM** library that converts raw indoor `.e57` laser scans in
 - **Python:** `3.10` or `3.11` (`>=3.10,<3.12`)
 - **GPU (recommended):** NVIDIA CUDA GPU (tested on **RTX 2060 6 GB VRAM** with `torch 2.13.0+cu126`, `tile_size_m: 4.0`, `batch_size: 1`)
 - **Package manager:** [`uv`](https://docs.astral.sh/uv/) (auto-installed by the Windows setup script if absent)
-- **Git:** Git for Windows
+- **Git & Git LFS:** Git for Windows with [Git LFS](https://git-lfs.com/) (`sample/` scan assets are tracked via LFS)
 
 ---
 
@@ -45,6 +45,7 @@ Automated **Scan-to-BIM** library that converts raw indoor `.e57` laser scans in
 ### Clone the Repository
 
 ```powershell
+git lfs install
 git clone https://github.com/patadia/3dscanstobeam.git
 cd 3dscanstobeam
 ```

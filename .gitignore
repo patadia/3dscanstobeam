@@ -28,12 +28,15 @@ htmlcov/
 .nox/
 
 # Local point clouds, BIM binaries & large scan datasets
-sample/
+# Note: sample/ files are tracked via Git LFS (.gitattributes)
 outputs/
 *.e57
+!sample/*.e57
 *.rcs
+!sample/*.rcs
 *.rcp
 *.rvt
+!sample/*.rvt
 *.rfa
 *.las
 *.laz
