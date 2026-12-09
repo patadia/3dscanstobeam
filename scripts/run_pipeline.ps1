@@ -4,6 +4,7 @@
 
 .EXAMPLE
     .\scripts\run_pipeline.ps1 -InputE57 sample\sample_es.e57 -OutDir outputs\sample_run -ProjectId SAMPLE-001
+    .\scripts\run_pipeline.ps1 -InputE57 sample\sample_es.e57 -CompareModels "sonata_scannet20,ptv1_s3dis,ransac_eigen_geom" -ProjectId BENCH-01
 #>
 [CmdletBinding()]
 param(
@@ -13,6 +14,10 @@ param(
     [string]$OutDir = "",
     [string]$ProjectId = "SCAN2BIM-001",
     [string]$ConfigPath = "",
+    [string]$ModelId = "",
+    [string]$CompareModels = "",
+    [switch]$AllModels,
+    [string]$Device = "",
     [ValidateSet("local_shifted", "world_restored")]
     [string]$CoordinateMode = "local_shifted"
 )
@@ -34,6 +39,10 @@ $ArgsList = @(
 )
 if ($OutDir -ne "") { $ArgsList += @("--out-dir", $OutDir) }
 if ($ConfigPath -ne "") { $ArgsList += @("--config", $ConfigPath) }
+if ($ModelId -ne "") { $ArgsList += @("--model", $ModelId) }
+if ($CompareModels -ne "") { $ArgsList += @("--compare-models", $CompareModels) }
+if ($AllModels) { $ArgsList += @("--all-models") }
+if ($Device -ne "") { $ArgsList += @("--device", $Device) }
 
 & $VenvPython @ArgsList
 exit $LASTEXITCODE

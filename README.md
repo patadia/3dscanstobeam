@@ -13,8 +13,11 @@ Automated **Scan-to-BIM** library that converts raw indoor `.e57` laser scans in
    │            - Preserves survey coordinates in float64 -> shift_metadata.json
    │            - Subtracts global min(XYZ) shift to avoid float32 truncation
    ▼  Stage 1b  SOR Denoising & Dual-Branch Split (preprocess/dual_branch.py)
-   ├───▶ Branch A (2.5 cm voxel, XYZ+RGB) ──▶ Stage 2a: Pure-PyTorch S3DIS CUDA Inference (s3dis_infer.py)
-   │                                                    (4m x 4m overlapping tiles, PointTransformer / RandLA-Net)
+   ├───▶ Branch A (2.5 cm voxel, XYZ+RGB) ──▶ Stage 2a: Multi-Model Segmentation Router (semantics/)
+   │                                                    - PTv3 / Sonata / Concerto / Utonia (ScanNet-20 + ceiling recovery)
+   │                                                    - Classic S3DIS (Point Transformer v1 / RandLA-Net)
+   │                                                    - Florent Poux Geometric (PCA Eigenvalues + RANSAC / Superpoints)
+   │                                                    - Hybrid PTv3-Sonata + Superpoint Regularization
    └───▶ Branch B (5 mm voxel + normals)  ◀── Stage 2b: cKDTree Label Transfer + classified.laz (label_transfer.py)
                                                │
                                                ▼  Stage 3a: Z-Histogram Storey Detection (storey_detector.py)
@@ -95,8 +98,8 @@ scripts\install_windows.bat
    # Or for CPU-only machines:
    # uv pip install --python .venv\Scripts\python.exe torch --index-url https://download.pytorch.org/whl/cpu
 
-   # Install scan2bim-walls-doors + dev/test tools
-   uv pip install --python .venv\Scripts\python.exe -e ".[dev]"
+   # Install scan2bim-walls-doors + dev/test + PTv3 foundation models
+   uv pip install --python .venv\Scripts\python.exe -e ".[dev,ptv3]"
    ```
 
 3. Verify the installation:
@@ -143,7 +146,27 @@ Key parameters in [default.yaml](configs/default.yaml):
 
 ---
 
-## Running the CLI Pipeline
+## Supported Segmentation Models (`semantics/registry.py`)
+
+Select any model via `--model <model_id>`, batch-compare via `--compare-models m1,m2,...`, or launch the Web Studio (`http://127.0.0.1:8000/`):
+
+| Model ID | Family | Taxonomy | Weights / Requirements | Notes |
+|---|---|---|---|---|
+| `ptv3_scannet` | PTv3 Foundation | ScanNet-20 (+ Ceiling Recovery) | `point-transformer-v3` | Supervised Point Transformer v3 U-Net (`~3.2 GB` VRAM) |
+| `sonata_scannet20` | PTv3 Foundation | ScanNet-20 (+ Ceiling Recovery) | `point-transformer-v3` | Sonata SSL backbone + ScanNet-20 probe (CVPR'25 Highlight) |
+| `concerto_scannet20` | PTv3 Foundation | ScanNet-20 (+ Ceiling Recovery) | `point-transformer-v3` | Concerto Large 2D-3D SSL backbone + ScanNet-20 probe |
+| `utonia_scannet20` | PTv3 Foundation | ScanNet-20 (+ Ceiling Recovery) | `point-transformer-v3` | Utonia 3D RoPE unified encoder + ScanNet-20 probe |
+| `hybrid_ptv3_superpoint` | Hybrid | ScanNet-20 + Superpoints | `point-transformer-v3` + Open3D | Pools PTv3 Sonata probs inside Florent Poux planar superpoints |
+| `ransac_eigen_geom` | Florent Poux Geometric | Geometric-6 | Zero weights (CPU) | PCA eigenvalues (`planarity`/`verticality`) + RANSAC + DBSCAN |
+| `superpoint_region_growing` | Florent Poux Superpoint | Geometric-6 | Zero weights (CPU) | Normal/coplanarity region-growing superpoint segmentation |
+| `ptv1_s3dis` | Classic DL | S3DIS-13 | `torch-pointcloud` HF | Pure-PyTorch Point Transformer v1 (`default`) |
+| `randlanet_s3dis` | Classic DL | S3DIS-13 | `torch-pointcloud` HF | Pure-PyTorch RandLA-Net S3DIS fallback |
+
+> **Windows Compatibility Note:** `point-transformer-v3` runs natively on Windows PyTorch CUDA (`torch>=2.10`) without needing `spconv` or `flash-attn`. Upstream Linux-only `drprojects/superpoint_transformer` (`pgeof`/`pycut-pursuit`) is complemented on Windows by the pure-Python `superpoint_region_growing` and `hybrid_ptv3_superpoint` implementations.
+
+---
+
+## Running the CLI Pipeline & Multi-Model Benchmark
 
 Using the Windows runner script:
 
@@ -167,6 +190,10 @@ Or directly via `.venv\Scripts\python.exe`:
 ### CLI Options
 
 - `E57_FILE`: Path to input `.e57` scan (meters).
+- `--list-models`: Display all registered segmentation models and local cache status.
+- `--model MODEL_ID`: Run a specific model (`sonata_scannet20`, `ptv3_scannet`, `hybrid_ptv3_superpoint`, `ransac_eigen_geom`, `ptv1_s3dis`, etc.).
+- `--compare-models M1,M2,...` / `--all-models`: Benchmark multiple models sharing Stage 1a/1b preprocessing into `outputs/<project_id>/runs/<model_id>/` + `benchmark_comparison.json`.
+- `--device {cuda,cpu}`: Override GPU/CPU device selection.
 - `--out-dir DIR`: Output directory (default: `outputs/<project_id>`).
 - `--project-id ID`: Project identifier embedded in exports (default: `SCAN2BIM-001`).
 - `--config YAML`: Custom YAML config overriding `configs/default.yaml`.
@@ -174,25 +201,42 @@ Or directly via `.venv\Scripts\python.exe`:
   - `local_shifted` (default): Exports shifted local meter coordinates (origin near `0, 0, 0`) alongside `global_shift_float64`.
   - `world_restored`: Restores original survey coordinates in `float64` prior to export.
 
+```powershell
+# Example: Compare PTv3 Sonata, S3DIS PTv1, and Florent Poux RANSAC+Eigenvalue on sample scan
+.\scripts\run_pipeline.bat `
+    -InputE57 sample\sample_es.e57 `
+    -CompareModels "ptv1_s3dis,sonata_scannet20,ransac_eigen_geom,hybrid_ptv3_superpoint" `
+    -OutDir outputs\bench_sample `
+    -ProjectId BENCH-SAMPLE
+```
+
 ---
 
-## Running the FastAPI Service
+## Interactive Comparison Webpage & FastAPI Service
 
-Start the async HTTP server on Windows:
+Start the web studio + HTTP server on Windows:
 
 ```powershell
 .\scripts\run_api.bat -BindHost 127.0.0.1 -Port 8000
 ```
 
-Interactive Swagger docs are automatically available at `http://127.0.0.1:8000/docs`.
+- **Web Studio (3D WebGL2 + 2D Floor Plan Diff + Model Metrics):** `http://127.0.0.1:8000/`
+- **Swagger OpenAPI Docs:** `http://127.0.0.1:8000/docs`
 
 ### Endpoints
 
 | Method | Path | Response Codes | Description |
 |---|---|---|---|
-| `POST` | `/projects/{project_id}/upload` | `202`, `400` | Multipart upload of an `.e57` file (`file=@scan.e57`); optional `?coordinate_mode=local_shifted\|world_restored`. Starts background pipeline execution. |
+| `GET` | `/` | `200` | Interactive **Scan2BIM Segmentation Lab** web application (3D WebGL2 viewer, class filters, confidence heatmap, 2D diff, benchmark charts). |
+| `GET` | `/api/models` | `200` | Registered segmentation models with family, taxonomy, and weight cache status. |
+| `GET` | `/api/samples` | `200` | Local `.e57` files in `sample/` and saved runs in `outputs/`. |
+| `POST` | `/projects/{project_id}/upload` | `202`, `400` | Multipart upload of an `.e57` file; optional `?model_id=...`. |
+| `POST` | `/projects/{project_id}/benchmark` | `202`, `400`, `404` | Benchmark comma-separated `model_ids` on an uploaded `.e57` or `sample_path`, sharing Stage 1a/1b preprocessing. |
 | `GET` | `/projects/{project_id}/status` | `200`, `404` | Returns `{"project_id", "status": "pending\|running\|done\|failed", "message"}`. |
-| `GET` | `/projects/{project_id}/bim-payload` | `200`, `202`, `404`, `422` | Returns `RevitBIMPayload` JSON when `done` (`202` while running, `422` on failure). |
+| `GET` | `/projects/{project_id}/comparison` | `200`, `404` | Returns `benchmark_comparison.json` across models. |
+| `GET` | `/projects/{project_id}/runs/{model_id}/preview` | `200`, `404` | Returns subsampled 3D WebGL point cloud + BIM geometry + QA preview JSON. |
+| `GET` | `/projects/{project_id}/runs/{model_id}/download/{artifact}` | `200`, `400`, `404` | Download `output.ifc`, `output.dxf`, `classified.laz`, `revit_bim_payload.json`, or `qa_report.json`. |
+| `GET` | `/projects/{project_id}/bim-payload` | `200`, `202`, `404`, `422` | Returns `RevitBIMPayload` JSON (`?model_id=...` optional). |
 
 ### Example HTTP Workflow (PowerShell)
 
@@ -246,11 +290,12 @@ src/scan2bim/
   ├── pipeline.py                 # Unified Stages 1a-5d orchestrator
   ├── ingest/e57_loader.py        # E57 loading & float64 global shift
   ├── preprocess/dual_branch.py   # SOR + Branch A / Branch B + normals
-  ├── semantics/                  # Pure-PyTorch S3DIS inference & LAZ export
+  ├── semantics/                  # PTv3, S3DIS, Florent Poux geometric, taxonomy, registry
   ├── geometry/                   # Storey detection, wall RANSAC, corner graph
   ├── openings/                   # Wall unroller & open/closed door detector
   ├── qa/fit_checker.py           # Point-to-surface residual QA engine
-  ├── export/                     # IFC4, DXF, Revit JSON exporters
-  └── api/main.py                 # FastAPI async HTTP service
+  ├── export/                     # IFC4, DXF, Revit JSON, viewer preview exporters
+  ├── web/                        # Scan2BIM Segmentation Lab (HTML/CSS/WebGL2 SPA)
+  └── api/main.py                 # FastAPI async service & model comparison studio
 tests/                            # Unit, integration, and E2E validator suite
 ```

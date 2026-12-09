@@ -25,6 +25,7 @@ dependencies = [
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.27.0",
     "python-multipart>=0.0.9",
+    "huggingface-hub>=0.23.0",
 ]
 
 [project.optional-dependencies]
@@ -33,9 +34,15 @@ dev = [
     "ruff>=0.3.0",
     "httpx>=0.27.0",
 ]
+ptv3 = [
+    "point-transformer-v3>=0.1.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+scan2bim = ["web/*.html", "web/*.css", "web/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

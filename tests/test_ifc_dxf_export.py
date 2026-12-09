@@ -13,10 +13,16 @@ import ifcopenshell.util.unit
 import ifcopenshell.validate
 import numpy as np
 import pytest
-from shapely.geometry import box
+from shapely.geometry import Point, Polygon, box
 
 from scan2bim.config import QAConfig
-from scan2bim.export import build_revit_payload, export_dxf, export_ifc4, export_revit_json
+from scan2bim.export import (
+    build_revit_payload,
+    build_storey_slab_polygons,
+    export_dxf,
+    export_ifc4,
+    export_revit_json,
+)
 from scan2bim.qa import QAReport, evaluate_fit_qa
 from scan2bim.schemas import (
     DoorElement,
@@ -636,3 +642,103 @@ def test_revit_json_roundtrip_non_mutating_and_validation(tmp_path: Path) -> Non
             bad_shift,
             coordinate_mode="world_restored",
         )
+
+
+def test_ifc4_tight_l_shaped_slab_polygons(tmp_path: Path) -> None:
+    """Verify IFC4 floor/ceiling slabs follow tight non-rectangular footprints."""
+    shift_meta = _make_shift_metadata()
+    storeys = [StoreyModel(storey_id="L1", name="Level_1", z_floor=0.0, z_ceiling=2.8)]
+    l_segs = [
+        ("W-1", (0.0, 0.0), (10.0, 0.0)),
+        ("W-2", (10.0, 0.0), (10.0, 4.0)),
+        ("W-3", (10.0, 4.0), (4.0, 4.0)),
+        ("W-4", (4.0, 4.0), (4.0, 10.0)),
+        ("W-5", (4.0, 10.0), (0.0, 10.0)),
+        ("W-6", (0.0, 10.0), (0.0, 0.0)),
+    ]
+    walls = [
+        WallElement(
+            wall_id=wid,
+            storey_id="L1",
+            start_xyz=(p1[0], p1[1], 0.0),
+            end_xyz=(p2[0], p2[1], 0.0),
+            height=2.8,
+            thickness=0.20,
+            thickness_source="measured_dual_face",
+            qa_pct_within_2cm=98.0,
+            qa_status="PASS",
+        )
+        for wid, p1, p2 in l_segs
+    ]
+
+    # Sample L-shaped interior floor (label=1) and ceiling (label=0) + stray outside noise
+    gx, gy = np.meshgrid(np.linspace(0.2, 9.8, 49), np.linspace(0.2, 9.8, 49))
+    pts_x = gx.ravel()
+    pts_y = gy.ravel()
+    inside_l = (pts_y <= 3.9) | (pts_x <= 3.9)
+    ix, iy = pts_x[inside_l], pts_y[inside_l]
+
+    n_in = len(ix)
+    noise_xy = np.array([[8.5, 8.5], [8.7, 8.5], [8.5, 8.7]], dtype=np.float64)
+    xyz = np.vstack(
+        [
+            np.column_stack((ix, iy, np.zeros(n_in))),
+            np.column_stack((noise_xy[:, 0], noise_xy[:, 1], np.zeros(len(noise_xy)))),
+            np.column_stack((ix, iy, np.full(n_in, 2.8))),
+        ]
+    )
+    labels = np.concatenate(
+        [
+            np.ones(n_in + len(noise_xy), dtype=np.int32),
+            np.zeros(n_in, dtype=np.int32),
+        ]
+    )
+    normals = np.vstack(
+        [
+            np.tile([0.0, 0.0, 1.0], (n_in + len(noise_xy), 1)),
+            np.tile([0.0, 0.0, -1.0], (n_in, 1)),
+        ]
+    )
+    cloud = PointCloudBatch(
+        xyz=xyz,
+        rgb=np.full((len(xyz), 3), 0.7, dtype=np.float32),
+        normals=normals,
+        semantic_labels=labels,
+    )
+
+    ifc_path = export_ifc4(
+        storeys,
+        walls,
+        [],
+        shift_meta,
+        tmp_path / "l_shape.ifc",
+        coordinate_mode="world_restored",
+        cloud=cloud,
+        validate=True,
+    )
+    jlog = ifcopenshell.validate.json_logger()
+    ifcopenshell.validate.validate(str(ifc_path), jlog, express_rules=True)
+    assert jlog.statements == []
+
+    ifc = ifcopenshell.open(str(ifc_path))
+    slabs = ifc.by_type("IfcSlab")
+    assert len(slabs) == 2
+
+    for slab in slabs:
+        rep_item = slab.Representation.Representations[0].Items[0]
+        local_pts = list(rep_item.SweptArea.OuterCurve.Points.CoordList)
+        mat = ifcopenshell.util.placement.get_local_placement(slab.ObjectPlacement)
+        ox, oy = float(mat[0, 3]), float(mat[1, 3])
+        world_poly = Polygon([(ox + px, oy + py) for px, py in local_pts])
+        assert world_poly.is_valid
+        # L-shape area ~66 m^2 (with wall half-thickness), far tighter than 100 m^2 AABB
+        assert 58.0 <= world_poly.area <= 74.0
+        assert world_poly.contains(Point(LARGE_SHIFT[0] + 2.0, LARGE_SHIFT[1] + 8.0))
+        assert not world_poly.contains(Point(LARGE_SHIFT[0] + 8.0, LARGE_SHIFT[1] + 8.0))
+
+    # Wall-only mode (no point cloud) should still hug the L-shape without filling cutout corner
+    wall_only = build_storey_slab_polygons(storeys, walls)
+    f_poly, c_poly = wall_only["L1"]
+    assert 58.0 <= f_poly.area <= 74.0
+    assert 58.0 <= c_poly.area <= 74.0
+    assert not f_poly.contains(Point(8.0, 8.0))

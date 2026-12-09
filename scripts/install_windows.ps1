@@ -18,6 +18,7 @@
 param(
     [switch]$CpuOnly,
     [string]$CudaIndex = "cu126",
+    [switch]$SkipPTv3,
     [switch]$VerifyTests
 )
 
@@ -88,9 +89,10 @@ if ($UseCuda) {
 & $UvExe pip install --python $VenvPython torch --index-url $TorchUrl
 if ($LASTEXITCODE -ne 0) { throw "Failed to install PyTorch from $TorchUrl." }
 
-# 4. Install editable package + dev dependencies
-Write-Host "[4/5] Installing scan2bim-walls-doors[dev] in editable mode..." -ForegroundColor Yellow
-& $UvExe pip install --python $VenvPython -e ".[dev]"
+# 4. Install editable package + dev (+ ptv3 optional) dependencies
+$Extras = if ($SkipPTv3) { "dev" } else { "dev,ptv3" }
+Write-Host "[4/5] Installing scan2bim-walls-doors[$Extras] in editable mode..." -ForegroundColor Yellow
+& $UvExe pip install --python $VenvPython -e ".[$Extras]"
 if ($LASTEXITCODE -ne 0) { throw "Failed to install editable package dependencies." }
 
 # 5. Verify installation
@@ -113,6 +115,7 @@ if ($VerifyTests) {
 
 Write-Host ""
 Write-Host "Setup complete! Next steps:" -ForegroundColor Green
-Write-Host "  Run CLI pipeline : .\scripts\run_pipeline.ps1 -InputE57 path\to\scan.e57"
-Write-Host "  Run FastAPI host : .\scripts\run_api.ps1"
-Write-Host "  Run tests & lint : .\scripts\run_tests.ps1"
+Write-Host "  List models      : .\.venv\Scripts\python.exe scripts\run_pipeline.py --list-models"
+Write-Host "  Run CLI pipeline : .\scripts\run_pipeline.bat -InputE57 sample\sample_es.e57 -ModelId sonata_scannet20"
+Write-Host "  Run Web Studio   : .\scripts\run_api.bat   (open http://127.0.0.1:8000/)"
+Write-Host "  Run tests & lint : .\scripts\run_tests.bat"

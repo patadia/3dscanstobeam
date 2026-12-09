@@ -23,6 +23,7 @@ if (-not (Test-Path $UvicornExe)) {
 }
 
 Write-Host "Starting Scan-to-BIM FastAPI server at http://${BindHost}:${Port}" -ForegroundColor Cyan
+Write-Host "Web Studio UI available at          http://${BindHost}:${Port}/" -ForegroundColor Green
 Write-Host "Swagger API docs available at       http://${BindHost}:${Port}/docs" -ForegroundColor Green
 
 $ArgsList = @("scan2bim.api.main:app", "--host", $BindHost, "--port", "$Port")

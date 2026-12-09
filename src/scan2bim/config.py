@@ -27,11 +27,25 @@ class PreprocessConfig(BaseModel):
 
 
 class SemanticsConfig(BaseModel):
+    model_id: str = "ptv1_s3dis"
     primary_checkpoint: str = "point-transformer.s3dis-area5.open3d"
     fallback_checkpoint: str = "randlanet.s3dis-area3.open3d"
+    allow_fallback: bool = True
+    use_fp16: bool = True
+    max_vram_gb: float = 4.5
     tile_size_m: float = 4.0
     tile_overlap_m: float = 1.0
     batch_size: int = 1
+    ptv3_tile_size_m: float = 12.0
+    ptv3_tile_overlap_m: float = 1.5
+    ptv3_max_points_per_pass: int = 380_000
+    ptv3_batch_max_tiles: int = 6
+    ptv3_grid_size_m: float = 0.02
+    geom_eigen_k: int = 20
+    geom_planarity_min: float = 0.45
+    superpoint_angle_deg: float = 12.0
+    superpoint_plane_dist_m: float = 0.03
+    superpoint_min_points: int = 12
 
 
 class GeometryConfig(BaseModel):

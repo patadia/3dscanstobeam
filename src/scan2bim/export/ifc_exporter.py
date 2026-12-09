@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import ifcopenshell
 import ifcopenshell.api.aggregate
@@ -18,9 +18,17 @@ import ifcopenshell.api.spatial
 import ifcopenshell.api.unit
 import ifcopenshell.validate
 import numpy as np
+from shapely.geometry import Polygon
 
 from scan2bim.export.revit_json import restore_points_float64, validate_coordinate_context
-from scan2bim.schemas import DoorElement, ShiftMetadata, StoreyModel, WallElement
+from scan2bim.export.slab_footprint import build_storey_slab_polygons
+from scan2bim.schemas import (
+    DoorElement,
+    PointCloudBatch,
+    ShiftMetadata,
+    StoreyModel,
+    WallElement,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +47,81 @@ def _pose_matrix(u_xy: tuple[float, float], origin_xyz: np.ndarray) -> np.ndarra
     return mat
 
 
+def _polygon_to_local_polyline(
+    poly: Polygon,
+) -> tuple[float, float, list[tuple[float, float]]]:
+    """Convert a local Shapely Polygon into (min_x, min_y, origin-relative polyline)."""
+    minx, miny, maxx, maxy = (float(v) for v in poly.bounds)
+    coords = list(poly.exterior.coords)
+    if len(coords) >= 2 and coords[0] == coords[-1]:
+        coords = coords[:-1]
+    if len(coords) < 3:
+        dx = max(0.5, maxx - minx)
+        dy = max(0.5, maxy - miny)
+        return minx, miny, [(0.0, 0.0), (dx, 0.0), (dx, dy), (0.0, dy)]
+    rel_poly = [(float(vx - minx), float(vy - miny)) for vx, vy in coords]
+    return minx, miny, rel_poly
+
+
+def _add_storey_slab(
+    model: ifcopenshell.file,
+    body_ctx: ifcopenshell.entity_instance,
+    ifc_storey: ifcopenshell.entity_instance,
+    *,
+    name: str,
+    predefined_type: str,
+    direction_sense: Literal["POSITIVE", "NEGATIVE"],
+    poly: Polygon,
+    z_local: float,
+    shift_metadata: ShiftMetadata,
+    coordinate_mode: Literal["local_shifted", "world_restored"],
+) -> None:
+    """Create and place one IfcSlab entity aligned tightly to its 2D footprint."""
+    min_x, min_y, slab_poly = _polygon_to_local_polyline(poly)
+    origin_eff = restore_points_float64(
+        np.array([[min_x, min_y, z_local]], dtype=np.float64),
+        shift_metadata,
+        coordinate_mode,
+    )[0]
+    slab = ifcopenshell.api.root.create_entity(
+        model,
+        ifc_class="IfcSlab",
+        predefined_type=predefined_type,
+        name=name,
+    )
+    rep = ifcopenshell.api.geometry.add_slab_representation(
+        model,
+        context=body_ctx,
+        depth=0.20,
+        direction_sense=direction_sense,
+        polyline=slab_poly,
+    )
+    ifcopenshell.api.geometry.assign_representation(model, product=slab, representation=rep)
+    ifcopenshell.api.spatial.assign_container(
+        model, products=[slab], relating_structure=ifc_storey
+    )
+    ifcopenshell.api.geometry.edit_object_placement(
+        model,
+        product=slab,
+        matrix=_pose_matrix((1.0, 0.0), origin_eff),
+        is_si=True,
+    )
+
+
+def _resolve_slab_pair(
+    storey_id: str,
+    override: dict[str, Any] | None,
+    computed: dict[str, tuple[Polygon, Polygon]],
+) -> tuple[Polygon, Polygon]:
+    if override is not None and storey_id in override:
+        entry = override[storey_id]
+        if isinstance(entry, tuple) and len(entry) == 2:
+            return entry[0], entry[1]
+        if isinstance(entry, Polygon):
+            return entry, entry
+    return computed[storey_id]
+
+
 def export_ifc4(
     storeys: list[StoreyModel],
     walls: list[WallElement],
@@ -49,6 +132,9 @@ def export_ifc4(
     coordinate_mode: Literal["local_shifted", "world_restored"] = "world_restored",
     project_name: str = "scan2bim",
     validate: bool = True,
+    wall_polygons: dict[str, Polygon] | None = None,
+    cloud: PointCloudBatch | None = None,
+    slab_polygons: dict[str, Any] | None = None,
 ) -> Path:
     """Export storeys, walls, openings, doors, and QA/state psets to validated IFC4."""
     shift_vec = validate_coordinate_context(coordinate_mode, shift_metadata)
@@ -115,20 +201,30 @@ def export_ifc4(
                 StoreyModel(storey_id=sid, name=sid, z_floor=z_min, z_ceiling=z_max)
             )
 
+    missing_storeys = [
+        st for st in effective_storeys if slab_polygons is None or st.storey_id not in slab_polygons
+    ]
+    computed_slabs = (
+        build_storey_slab_polygons(
+            missing_storeys,
+            walls,
+            wall_polygons=wall_polygons,
+            cloud=cloud,
+        )
+        if missing_storeys
+        else {}
+    )
+
     ifc_storeys: dict[str, ifcopenshell.entity_instance] = {}
     first_ifc_storey: ifcopenshell.entity_instance | None = None
 
     for storey in effective_storeys:
         z_pts = restore_points_float64(
-            np.array(
-                [[0.0, 0.0, storey.z_floor], [0.0, 0.0, storey.z_ceiling]],
-                dtype=np.float64,
-            ),
+            np.array([[0.0, 0.0, storey.z_floor]], dtype=np.float64),
             shift_metadata,
             coordinate_mode,
         )
         z_floor_eff = float(z_pts[0, 2])
-        z_ceil_eff = float(z_pts[1, 2])
 
         ifc_storey = ifcopenshell.api.root.create_entity(
             model, ifc_class="IfcBuildingStorey", name=storey.name
@@ -148,66 +244,30 @@ def export_ifc4(
         if first_ifc_storey is None:
             first_ifc_storey = ifc_storey
 
-        storey_walls = [w for w in walls if w.storey_id == storey.storey_id]
-        if storey_walls:
-            xs: list[float] = []
-            ys: list[float] = []
-            max_half_t = 0.0
-            for w in storey_walls:
-                p1, p2 = wall_coords_eff[w.wall_id]
-                xs.extend([float(p1[0]), float(p2[0])])
-                ys.extend([float(p1[1]), float(p2[1])])
-                max_half_t = max(max_half_t, 0.5 * float(w.thickness))
-            pad = 0.5 + max_half_t
-            min_x, max_x = min(xs) - pad, max(xs) + pad
-            min_y, max_y = min(ys) - pad, max(ys) + pad
-        else:
-            min_x, max_x = float(shift_xy[0]) - 1.0, float(shift_xy[0]) + 1.0
-            min_y, max_y = float(shift_xy[1]) - 1.0, float(shift_xy[1]) + 1.0
-
-        dx = max(0.5, max_x - min_x)
-        dy = max(0.5, max_y - min_y)
-        slab_poly = [(0.0, 0.0), (dx, 0.0), (dx, dy), (0.0, dy)]
-
-        floor_slab = ifcopenshell.api.root.create_entity(
-            model, ifc_class="IfcSlab", predefined_type="FLOOR", name=f"{storey.storey_id}_Floor"
-        )
-        floor_rep = ifcopenshell.api.geometry.add_slab_representation(
-            model, context=body_ctx, depth=0.20, direction_sense="NEGATIVE", polyline=slab_poly
-        )
-        ifcopenshell.api.geometry.assign_representation(
-            model, product=floor_slab, representation=floor_rep
-        )
-        ifcopenshell.api.spatial.assign_container(
-            model, products=[floor_slab], relating_structure=ifc_storey
-        )
-        ifcopenshell.api.geometry.edit_object_placement(
+        floor_poly, ceil_poly = _resolve_slab_pair(storey.storey_id, slab_polygons, computed_slabs)
+        _add_storey_slab(
             model,
-            product=floor_slab,
-            matrix=_pose_matrix((1.0, 0.0), np.array([min_x, min_y, z_floor_eff])),
-            is_si=True,
+            body_ctx,
+            ifc_storey,
+            name=f"{storey.storey_id}_Floor",
+            predefined_type="FLOOR",
+            direction_sense="NEGATIVE",
+            poly=floor_poly,
+            z_local=float(storey.z_floor),
+            shift_metadata=shift_metadata,
+            coordinate_mode=coordinate_mode,
         )
-
-        ceil_slab = ifcopenshell.api.root.create_entity(
+        _add_storey_slab(
             model,
-            ifc_class="IfcSlab",
-            predefined_type="CEILING",
+            body_ctx,
+            ifc_storey,
             name=f"{storey.storey_id}_Ceiling",
-        )
-        ceil_rep = ifcopenshell.api.geometry.add_slab_representation(
-            model, context=body_ctx, depth=0.20, direction_sense="POSITIVE", polyline=slab_poly
-        )
-        ifcopenshell.api.geometry.assign_representation(
-            model, product=ceil_slab, representation=ceil_rep
-        )
-        ifcopenshell.api.spatial.assign_container(
-            model, products=[ceil_slab], relating_structure=ifc_storey
-        )
-        ifcopenshell.api.geometry.edit_object_placement(
-            model,
-            product=ceil_slab,
-            matrix=_pose_matrix((1.0, 0.0), np.array([min_x, min_y, z_ceil_eff])),
-            is_si=True,
+            predefined_type="CEILING",
+            direction_sense="POSITIVE",
+            poly=ceil_poly,
+            z_local=float(storey.z_ceiling),
+            shift_metadata=shift_metadata,
+            coordinate_mode=coordinate_mode,
         )
 
     wall_by_id: dict[str, WallElement] = {}

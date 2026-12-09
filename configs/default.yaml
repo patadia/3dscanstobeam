@@ -17,11 +17,25 @@ preprocess:
   prefer_existing_e57_normals: true
 
 semantics:
+  model_id: "ptv1_s3dis"
   primary_checkpoint: "point-transformer.s3dis-area5.open3d"
   fallback_checkpoint: "randlanet.s3dis-area3.open3d"
-  tile_size_m: 4.0          # 4.0 m safe for 6 GB RTX 2060; set 6.0 m for >=8 GB GPUs
+  allow_fallback: true
+  use_fp16: true
+  max_vram_gb: 4.5             # Hard CUDA VRAM ceiling (4.5 GB safe on 6 GB RTX 2060 WDDM)
+  tile_size_m: 4.0             # 4.0 m safe for quadratic k-NN S3DIS models (PTv1/RandLA-Net)
   tile_overlap_m: 1.0
   batch_size: 1
+  ptv3_tile_size_m: 12.0       # Room-scale tiling for sparse-voxel PTv3 models
+  ptv3_tile_overlap_m: 1.5
+  ptv3_max_points_per_pass: 380000
+  ptv3_batch_max_tiles: 6
+  ptv3_grid_size_m: 0.02
+  geom_eigen_k: 20
+  geom_planarity_min: 0.45
+  superpoint_angle_deg: 12.0
+  superpoint_plane_dist_m: 0.03
+  superpoint_min_points: 12
 
 geometry:
   z_bin_size_m: 0.02

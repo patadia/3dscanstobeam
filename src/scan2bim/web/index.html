@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Scan2BIM Segmentation Lab — PTv3, S3DIS &amp; Florent Poux</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">SCAN2BIM LAB</span>
+        <div>
+          <div class="brand-title">Multi-Model 3D Semantic Segmentation &amp; BIM Inspector</div>
+          <div class="brand-sub">Compare PTv3 / Sonata / Concerto / S3DIS / Florent Poux Geometric &amp; Hybrid pipelines</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="field-inline">
+          <label for="projectSelect">Saved Project</label>
+          <select id="projectSelect"></select>
+        </div>
+        <div class="field-inline">
+          <label for="projectIdInput">Run ID</label>
+          <input id="projectIdInput" type="text" value="BENCH-001" style="width: 110px;" />
+        </div>
+        <button id="refreshBtn" class="btn btn-sm" type="button">Refresh</button>
+        <button id="openLogsBtn" class="btn btn-sm" type="button">Logs (<span id="logsCountPill">0</span>)</button>
+        <span id="statusPill" class="status-pill">Idle</span>
+      </div>
+    </header>
+
+    <div id="processBanner" class="process-banner">
+      <div class="process-meta">
+        <span id="progressStageBadge" class="stage-badge">IDLE</span>
+        <span id="progressMessage" class="process-msg">Ready — select a project, sample, or upload an .e57 file.</span>
+      </div>
+      <div class="progress-right">
+        <div class="progress-track" aria-label="Process progress">
+          <div id="progressBarFill" class="progress-fill" style="width: 0%;"></div>
+        </div>
+        <span id="progressPctLabel" class="progress-pct">0%</span>
+        <span id="progressElapsedLabel" class="progress-elapsed">0.0s</span>
+      </div>
+    </div>
+
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="section-card">
+          <div class="section-title">
+            <span>1. Input Laser Scan (.e57)</span>
+          </div>
+          <div class="scan-source-row">
+            <div class="field-inline">
+              <label for="sampleSelect">Workspace Sample</label>
+              <select id="sampleSelect" style="width: 100%;"></select>
+            </div>
+            <label class="file-drop" for="e57FileInput">
+              <span id="uploadFileName">Or drop / select custom .e57 file...</span>
+              <input id="e57FileInput" type="file" accept=".e57" style="display: none;" />
+            </label>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">
+            <span>2. Segmentation Models</span>
+            <button id="selectTrioBtn" class="btn btn-sm" type="button">Select Trio</button>
+          </div>
+          <div id="modelList" class="model-list"></div>
+          <div style="display: flex; gap: 6px; margin-top: 4px;">
+            <button id="runBenchmarkBtn" class="btn btn-primary" style="flex: 1;" type="button">
+              Run / Compare Selected
+            </button>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">
+            <span>3. Canonical Class Filter</span>
+            <button id="toggleAllClassesBtn" class="btn btn-sm" type="button">All</button>
+          </div>
+          <div id="classFilters" class="class-grid"></div>
+        </div>
+      </aside>
+
+      <main class="main-pane">
+        <div class="tabs-bar">
+          <div class="tab-buttons">
+            <button class="tab-btn active" data-tab="view3d" type="button">3D Point Cloud + BIM</button>
+            <button class="tab-btn" data-tab="floorplan" type="button">2D Floor Plan Diff</button>
+            <button class="tab-btn" data-tab="benchmark" type="button">Benchmark Metrics &amp; Exports</button>
+            <button class="tab-btn" data-tab="logs" type="button">
+              Process &amp; Logs <span id="logsTabBadge" class="tab-count">0</span>
+            </button>
+          </div>
+          <div id="runSwitcher" class="run-switcher"></div>
+        </div>
+
+        <div id="kpiStrip" class="kpi-strip">
+          <div class="kpi-box"><div class="kpi-label">Active Model</div><div id="kpiModel" class="kpi-val">-</div></div>
+          <div class="kpi-box"><div class="kpi-label">Runtime / VRAM</div><div id="kpiPerf" class="kpi-val">-</div></div>
+          <div class="kpi-box"><div class="kpi-label">Walls (Dual-Face)</div><div id="kpiWalls" class="kpi-val">-</div></div>
+          <div class="kpi-box"><div class="kpi-label">Doors</div><div id="kpiDoors" class="kpi-val">-</div></div>
+          <div class="kpi-box"><div class="kpi-label">QA Pass &le;2cm</div><div id="kpiQaPass" class="kpi-val">-</div></div>
+          <div class="kpi-box"><div class="kpi-label">Overall RMSE</div><div id="kpiRmse" class="kpi-val">-</div></div>
+        </div>
+
+        <div class="tab-content">
+          <section id="tab-view3d" class="tab-panel active">
+            <div class="viewport-toolbar">
+              <div class="tool-group">
+                <div class="field-inline">
+                  <label for="colorModeSelect">Color</label>
+                  <select id="colorModeSelect">
+                    <option value="canonical">Canonical BIM Classes (13)</option>
+                    <option value="raw">Raw Model Taxonomy</option>
+                    <option value="confidence">Confidence Heatmap</option>
+                    <option value="rgb">True Scan RGB</option>
+                  </select>
+                </div>
+                <div class="field-inline">
+                  <label for="pointSizeInput">Pt Size</label>
+                  <input id="pointSizeInput" type="range" min="1" max="8" step="0.5" value="2.5" style="width: 72px;" />
+                </div>
+                <label class="field-inline" style="cursor: pointer;">
+                  <input id="overlayToggle" type="checkbox" checked />
+                  <span>3D Wall/Door Overlay</span>
+                </label>
+                <label class="field-inline" style="cursor: pointer;">
+                  <input id="lockCamToggle" type="checkbox" checked />
+                  <span>Preserve Camera on Switch</span>
+                </label>
+              </div>
+              <div class="tool-group">
+                <button class="btn btn-sm" data-cam="iso" type="button">Iso</button>
+                <button class="btn btn-sm" data-cam="top" type="button">Top</button>
+                <button class="btn btn-sm" data-cam="front" type="button">Front</button>
+              </div>
+            </div>
+
+            <div class="canvas-wrap">
+              <canvas id="glCanvas"></canvas>
+              <div id="canvasHud" class="canvas-hud">
+                Left drag: Orbit | Right / Shift+drag: Pan | Wheel: Zoom
+              </div>
+            </div>
+          </section>
+
+          <section id="tab-floorplan" class="tab-panel">
+            <div class="viewport-toolbar">
+              <div class="tool-group">
+                <div class="field-inline">
+                  <label for="compareASelect">Model A (Left)</label>
+                  <select id="compareASelect"></select>
+                </div>
+                <div class="field-inline">
+                  <label for="compareBSelect">Model B (Right)</label>
+                  <select id="compareBSelect"></select>
+                </div>
+                <div class="field-inline">
+                  <label for="planColorSelect">Wall Color</label>
+                  <select id="planColorSelect">
+                    <option value="qa">QA Fit (&ge;90% / 70-90% / &lt;70%)</option>
+                    <option value="thickness">Thickness Source (Dual-Face vs Default)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="wallInspectorText" style="font-size: 11px; color: var(--muted); font-family: var(--mono);">
+                Hover a wall to inspect length, thickness, and RMSE.
+              </div>
+            </div>
+
+            <div class="floorplan-grid">
+              <div class="floorplan-card">
+                <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:600;">
+                  <span id="planTitleA">Model A</span>
+                  <span id="planMetaA" style="color:var(--muted); font-family:var(--mono);"></span>
+                </div>
+                <div class="floorplan-svg-wrap"><svg id="svgPlanA"></svg></div>
+              </div>
+              <div class="floorplan-card">
+                <div style="display:flex; justify-content:space-between; font-size:12px; font-weight:600;">
+                  <span id="planTitleB">Model B</span>
+                  <span id="planMetaB" style="color:var(--muted); font-family:var(--mono);"></span>
+                </div>
+                <div class="floorplan-svg-wrap"><svg id="svgPlanB"></svg></div>
+              </div>
+            </div>
+          </section>
+
+          <section id="tab-benchmark" class="tab-panel">
+            <div class="dist-bars">
+              <div class="section-title">
+                <span>Semantic Class Composition Across Models (Branch A %)</span>
+                <span style="font-weight:400;">Amber: Wall | Slate: Floor | Blue: Ceiling | Green: Door | Gray: Furniture/Clutter</span>
+              </div>
+              <div id="distBarsContainer"></div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Family</th>
+                    <th>Taxonomy</th>
+                    <th>Time (s)</th>
+                    <th>VRAM (MB)</th>
+                    <th>Mean Conf</th>
+                    <th>Wall %</th>
+                    <th>Ceil %</th>
+                    <th>Walls (Dual)</th>
+                    <th>Doors</th>
+                    <th>Pass &le;2cm</th>
+                    <th>RMSE (cm)</th>
+                    <th>Downloads</th>
+                  </tr>
+                </thead>
+                <tbody id="benchmarkTableBody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section id="tab-logs" class="tab-panel">
+            <div class="logs-panel-head">
+              <div id="stageStepper" class="stage-stepper">
+                <span class="step-chip" data-step="upload">Upload</span>
+                <span class="step-chip" data-step="s1a">1a Ingest</span>
+                <span class="step-chip" data-step="s1b">1b Preprocess</span>
+                <span class="step-chip" data-step="s2a">2a Semantics</span>
+                <span class="step-chip" data-step="s2b">2b Transfer</span>
+                <span class="step-chip" data-step="s3">3 Storeys/Walls</span>
+                <span class="step-chip" data-step="s4">4 Doors</span>
+                <span class="step-chip" data-step="s5">5 QA/Exports</span>
+              </div>
+              <div class="logs-toolbar">
+                <select id="logSourceFilter" style="width: 120px;">
+                  <option value="all">All Logs</option>
+                  <option value="server">Server Pipeline</option>
+                  <option value="ui">Client Actions</option>
+                  <option value="warn">Warnings/Errors</option>
+                </select>
+                <label class="field-inline" style="cursor: pointer;">
+                  <input id="autoScrollLogsToggle" type="checkbox" checked />
+                  <span>Auto-scroll</span>
+                </label>
+                <button id="copyLogsBtn" class="btn btn-sm" type="button">Copy</button>
+                <button id="clearLogsBtn" class="btn btn-sm" type="button">Clear</button>
+              </div>
+            </div>
+            <div id="processLogBox" class="process-log-box" role="log" aria-live="polite"></div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

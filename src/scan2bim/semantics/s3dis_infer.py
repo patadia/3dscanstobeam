@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import struct
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -13,31 +14,19 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from scipy.spatial import cKDTree
 
 from scan2bim.config import SemanticsConfig
+from scan2bim.progress import coerce_progress_reporter
 from scan2bim.schemas import PointCloudBatch
+from scan2bim.semantics.common import compute_class_histogram, generate_xy_tiles
+from scan2bim.semantics.registry import CHECKPOINT_ALIASES
+from scan2bim.semantics.taxonomy import NUM_CANONICAL_CLASSES, S3DIS_CLASSES
 
 logger = logging.getLogger(__name__)
 
-S3DIS_CLASSES: dict[int, str] = {
-    0: "ceiling",
-    1: "floor",
-    2: "wall",
-    3: "beam",
-    4: "column",
-    5: "window",
-    6: "door",
-    7: "table",
-    8: "chair",
-    9: "sofa",
-    10: "bookcase",
-    11: "board",
-    12: "clutter",
-}
-
-NUM_S3DIS_CLASSES = 13
+NUM_S3DIS_CLASSES = NUM_CANONICAL_CLASSES
 MAX_POINTS_PER_PASS = 45_000
 MAX_VRAM_BYTES = int(5.5 * (1024**3))
 
@@ -55,7 +44,7 @@ _SAFETENSORS_DTYPES: dict[str, np.dtype[Any]] = {
 
 
 class InferenceResult(BaseModel):
-    """Output contract of Stage 2a tiled S3DIS inference."""
+    """Output contract of Stage 2a semantic segmentation inference."""
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -65,6 +54,14 @@ class InferenceResult(BaseModel):
     device: str
     tile_count: int
     peak_vram_bytes: int
+    model_id: str = "ptv1_s3dis"
+    taxonomy: str = "s3dis_13"
+    raw_labels: np.ndarray | None = None
+    raw_probs: np.ndarray | None = None
+    raw_class_names: list[str] | None = None
+    elapsed_s: float = 0.0
+    class_histogram: dict[str, int] = Field(default_factory=dict)
+    extra: dict[str, Any] = Field(default_factory=dict)
 
 
 def load_safetensors(path: str | Path) -> dict[str, torch.Tensor]:
@@ -969,33 +966,7 @@ def _generate_xy_tiles(
     tile_overlap_m: float,
 ) -> list[tuple[float, float, float, float]]:
     """Partition the XY bounding box into overlapping spatial tiles."""
-    x_min, y_min = float(xy[:, 0].min()), float(xy[:, 1].min())
-    x_max, y_max = float(xy[:, 0].max()), float(xy[:, 1].max())
-    if (x_max - x_min) <= tile_size_m and (y_max - y_min) <= tile_size_m:
-        return [(x_min, x_max, y_min, y_max)]
-
-    stride = tile_size_m - tile_overlap_m
-
-    def _axis_starts(lo: float, hi: float) -> list[float]:
-        if (hi - lo) <= tile_size_m:
-            return [lo]
-        starts: list[float] = []
-        cur = lo
-        while cur + tile_size_m < hi - 1e-6:
-            starts.append(cur)
-            cur += stride
-        last = max(lo, hi - tile_size_m)
-        if not starts or abs(starts[-1] - last) > 1e-6:
-            starts.append(last)
-        return starts
-
-    xs = _axis_starts(x_min, x_max)
-    ys = _axis_starts(y_min, y_max)
-    tiles: list[tuple[float, float, float, float]] = []
-    for x0 in xs:
-        for y0 in ys:
-            tiles.append((x0, x0 + tile_size_m, y0, y0 + tile_size_m))
-    return tiles
+    return generate_xy_tiles(xy, tile_size_m, tile_overlap_m)
 
 
 def _instantiate_model(
@@ -1051,12 +1022,17 @@ def _infer_with_checkpoint(
     cfg: SemanticsConfig,
     ckpt_spec: str,
     torch_device: torch.device,
+    progress_callback: Any | None = None,
 ) -> InferenceResult:
     """Load a checkpoint and run spatial XY tiled inference across Branch A."""
+    reporter = coerce_progress_reporter(progress_callback, default_stage="Stage 2a: Semantics")
+    t0 = time.perf_counter()
+    reporter.report(4.0, f"Loading S3DIS checkpoint {ckpt_spec}...")
     config, state_dict, resolved_ckpt = resolve_checkpoint(ckpt_spec)
     class_perm = _build_class_remap(config.get("classes"))
     model, arch = _instantiate_model(config, state_dict, ckpt_spec)
     model.to(torch_device)
+    reporter.report(10.0, f"Running tiled {arch} inference...")
 
     is_cuda = torch_device.type == "cuda"
     if is_cuda:
@@ -1070,11 +1046,12 @@ def _infer_with_checkpoint(
     prob_sum = np.zeros((n_pts, NUM_S3DIS_CLASSES), dtype=np.float64)
     visit_count = np.zeros(n_pts, dtype=np.int32)
     executed_tiles = 0
+    total_tiles = max(1, len(tiles))
 
     rng = np.random.default_rng(42)
 
     try:
-        for x0, x1, y0, y1 in tiles:
+        for t_idx, (x0, x1, y0, y1) in enumerate(tiles, start=1):
             mask = (
                 (xyz[:, 0] >= x0 - 1e-9)
                 & (xyz[:, 0] <= x1 + 1e-9)
@@ -1083,6 +1060,10 @@ def _infer_with_checkpoint(
             )
             tile_idx = np.flatnonzero(mask)
             if len(tile_idx) == 0:
+                reporter.report(
+                    10.0 + 84.0 * (t_idx / total_tiles),
+                    f"[{arch}] Tile {t_idx}/{total_tiles} (empty)",
+                )
                 continue
 
             executed_tiles += 1
@@ -1105,6 +1086,11 @@ def _infer_with_checkpoint(
                 if is_cuda:
                     torch.cuda.empty_cache()
 
+            reporter.report(
+                10.0 + 84.0 * (t_idx / total_tiles),
+                f"[{arch}] Tile {t_idx}/{total_tiles} ({len(tile_idx):,} pts)",
+            )
+
         peak_vram_bytes = int(torch.cuda.max_memory_allocated(torch_device)) if is_cuda else 0
     finally:
         model.cpu()
@@ -1112,9 +1098,11 @@ def _infer_with_checkpoint(
         if is_cuda:
             torch.cuda.empty_cache()
 
-    if is_cuda and peak_vram_bytes >= MAX_VRAM_BYTES:
+    max_vram_bytes = int(cfg.max_vram_gb * (1024**3))
+    if is_cuda and peak_vram_bytes >= max_vram_bytes:
         raise RuntimeError(
-            f"Peak CUDA VRAM {peak_vram_bytes / (1024**3):.2f} GB exceeded 5.50 GB limit."
+            f"Peak CUDA VRAM {peak_vram_bytes / (1024**3):.2f} GB exceeded "
+            f"{cfg.max_vram_gb:.2f} GB limit."
         )
 
     probs_out = np.empty((n_pts, NUM_S3DIS_CLASSES), dtype=np.float32)
@@ -1135,6 +1123,11 @@ def _infer_with_checkpoint(
             probs_out[:] = np.float32(1.0 / NUM_S3DIS_CLASSES)
 
     labels_out = np.argmax(probs_out, axis=1).astype(np.int32)
+    elapsed_s = float(time.perf_counter() - t0)
+    resolved_mid = CHECKPOINT_ALIASES.get(
+        ckpt_spec,
+        "randlanet_s3dis" if "randlanet" in arch else "ptv1_s3dis",
+    )
     updated_a = branch_a.model_copy(
         update={
             "semantic_labels": labels_out,
@@ -1148,6 +1141,13 @@ def _infer_with_checkpoint(
         device=str(torch_device),
         tile_count=executed_tiles,
         peak_vram_bytes=peak_vram_bytes,
+        model_id=resolved_mid,
+        taxonomy="s3dis_13",
+        raw_labels=labels_out.copy(),
+        raw_probs=probs_out.copy(),
+        raw_class_names=[S3DIS_CLASSES[i] for i in range(NUM_S3DIS_CLASSES)],
+        elapsed_s=round(elapsed_s, 3),
+        class_histogram=compute_class_histogram(labels_out),
     )
 
 
@@ -1157,6 +1157,7 @@ def infer_s3dis_tiled(
     *,
     device: str | None = None,
     checkpoint: str | None = None,
+    progress_callback: Any | None = None,
 ) -> InferenceResult:
     """Run spatially tiled S3DIS 13-class semantic inference on Branch A."""
     cfg = cfg or SemanticsConfig()
@@ -1183,10 +1184,18 @@ def infer_s3dis_tiled(
         raise RuntimeError(f"Requested CUDA device {dev_str!r}, but CUDA is not available.")
 
     if checkpoint is not None:
-        return _infer_with_checkpoint(branch_a, cfg, checkpoint, torch_device)
+        return _infer_with_checkpoint(
+            branch_a, cfg, checkpoint, torch_device, progress_callback=progress_callback
+        )
 
     try:
-        return _infer_with_checkpoint(branch_a, cfg, cfg.primary_checkpoint, torch_device)
+        return _infer_with_checkpoint(
+            branch_a,
+            cfg,
+            cfg.primary_checkpoint,
+            torch_device,
+            progress_callback=progress_callback,
+        )
     except Exception as exc:
         logger.warning(
             "Primary checkpoint %s failed (%s); falling back to %s.",
@@ -1194,4 +1203,10 @@ def infer_s3dis_tiled(
             exc,
             cfg.fallback_checkpoint,
         )
-        return _infer_with_checkpoint(branch_a, cfg, cfg.fallback_checkpoint, torch_device)
+        return _infer_with_checkpoint(
+            branch_a,
+            cfg,
+            cfg.fallback_checkpoint,
+            torch_device,
+            progress_callback=progress_callback,
+        )

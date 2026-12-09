@@ -26,7 +26,13 @@ Write-Host "Running ruff check..." -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Running pytest..." -ForegroundColor Cyan
-$PytestArgs = @("-v", "--tb=short")
-if ($Filter -ne "") { $PytestArgs += @("-k", $Filter) }
-& $PytestExe @PytestArgs
+if ($Filter -ne "") {
+    & $PytestExe -v --tb=short -k $Filter
+    exit $LASTEXITCODE
+}
+
+& $PytestExe tests/e2e -v --tb=short
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+& $PytestExe tests --ignore=tests/e2e -v --tb=short
 exit $LASTEXITCODE

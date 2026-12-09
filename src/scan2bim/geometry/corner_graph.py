@@ -175,19 +175,29 @@ def _merge_collinear_segments(
     return segs
 
 
-def _extract_valid_polygon(geom: object) -> Polygon | None:
+def _extract_valid_polygon(geom: object, *, _depth: int = 0) -> Polygon | None:
     """Convert any Shapely geometry result into a valid non-empty Polygon if possible."""
-    if geom is None:
+    if geom is None or _depth > 4:
+        return None
+    if getattr(geom, "is_empty", False):
         return None
     if isinstance(geom, Polygon):
-        if geom.is_valid and not geom.is_empty and geom.area > 1e-8:
+        if geom.area <= 1e-8:
+            return None
+        if geom.is_valid:
             return geom
         fixed = make_valid(geom)
-        if fixed is geom:
+        if fixed is None or fixed.is_empty or fixed is geom:
             return None
-        return _extract_valid_polygon(fixed)
+        if isinstance(fixed, Polygon) and fixed.area <= 1e-8:
+            return None
+        return _extract_valid_polygon(fixed, _depth=_depth + 1)
     if isinstance(geom, (MultiPolygon, GeometryCollection)):
-        polys = [p for p in (_extract_valid_polygon(g) for g in geom.geoms) if p is not None]
+        polys = [
+            p
+            for p in (_extract_valid_polygon(g, _depth=_depth + 1) for g in geom.geoms)
+            if p is not None
+        ]
         if not polys:
             return None
         return max(polys, key=lambda p: p.area)

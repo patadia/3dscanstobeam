@@ -11,7 +11,9 @@ import pytest
 from fastapi.testclient import TestClient
 from scipy.spatial import cKDTree
 
+from scan2bim.api import main as api_main
 from scan2bim.api.main import _JOBS, _lock, app
+from scan2bim.progress import ProgressReporter
 from scan2bim.schemas import PointCloudBatch, RevitBIMPayload
 from scan2bim.semantics.s3dis_infer import NUM_S3DIS_CLASSES, InferenceResult
 from tests.e2e.generators import (
@@ -208,3 +210,114 @@ def test_cli_run_pipeline_unmocked_real_inference_smoke(tmp_path: Path) -> None:
     assert summary["point_count_raw"] > 0
     validate_classified_laz(out_dir / "classified.laz")
     validate_revit_payload_file(out_dir / "revit_bim_payload.json")
+
+
+def test_api_webapp_models_benchmark_and_preview(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify web UI route, model catalog, multi-model benchmark, preview, and downloads."""
+    monkeypatch.setattr(api_main, "_REPO_ROOT", tmp_path)
+    (tmp_path / "sample").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "outputs").mkdir(parents=True, exist_ok=True)
+
+    scene = build_single_room_scene(
+        width_m=3.2, depth_m=2.8, height_m=2.5, point_spacing_m=0.03, seed=21
+    )
+    rgb_u8 = np.clip(np.round(scene.cloud_branch_b.rgb * 255.0), 0, 255).astype(np.uint8)
+    write_synthetic_e57(
+        tmp_path / "sample" / "demo_room.e57",
+        scene.cloud_branch_b.xyz,
+        rgb_u8,
+        translation=(1.5, 1.5, 1.2),
+    )
+
+    client = TestClient(app)
+
+    r_home = client.get("/")
+    assert r_home.status_code == 200
+    assert "Scan2BIM Segmentation Lab" in r_home.text
+    assert "progressBarFill" in r_home.text
+    assert "processLogBox" in r_home.text
+
+    r_models = client.get("/api/models")
+    assert r_models.status_code == 200
+    m_ids = {m["spec"]["model_id"] for m in r_models.json()["models"]}
+    assert {"sonata_scannet20", "ptv3_scannet", "ransac_eigen_geom", "ptv1_s3dis"}.issubset(m_ids)
+
+    r_samples = client.get("/api/samples")
+    assert r_samples.status_code == 200
+    assert r_samples.json()["samples"][0]["path"] == "sample/demo_room.e57"
+
+    r_bench = client.post(
+        "/projects/WEB-BENCH/benchmark",
+        data={
+            "model_ids": "ransac_eigen_geom,superpoint_region_growing",
+            "sample_path": "sample/demo_room.e57",
+        },
+    )
+    assert r_bench.status_code == 202
+
+    r_st = client.get("/projects/WEB-BENCH/status")
+    assert r_st.status_code == 200
+    st_json = r_st.json()
+    assert st_json["status"] == "done"
+    assert st_json["progress_pct"] == 100.0
+    assert st_json["progress"] == 100.0
+    assert st_json["stage"] == "Complete"
+    assert st_json["total_logs"] > 0
+    assert len(st_json["logs"]) == st_json["total_logs"]
+    assert (tmp_path / "outputs" / "WEB-BENCH" / "process.log").exists()
+
+    # Incremental polling with `since`
+    since_n = max(0, st_json["total_logs"] - 2)
+    r_inc = client.get(f"/projects/WEB-BENCH/status?since={since_n}")
+    assert r_inc.status_code == 200
+    inc_json = r_inc.json()
+    assert inc_json["log_offset"] == since_n
+    assert len(inc_json["logs"]) == st_json["total_logs"] - since_n
+
+    # Persisted log endpoint works even after clearing in-memory _JOBS
+    with _lock:
+        _JOBS.clear()
+    r_logs = client.get("/projects/WEB-BENCH/logs")
+    assert r_logs.status_code == 200
+    assert len(r_logs.json()["logs"]) > 0
+    r_saved_st = client.get("/projects/WEB-BENCH/status")
+    assert r_saved_st.status_code == 200
+    assert r_saved_st.json()["progress_pct"] == 100.0
+    assert len(r_saved_st.json()["logs"]) > 0
+
+    r_comp = client.get("/projects/WEB-BENCH/comparison")
+    assert r_comp.status_code == 200
+    runs = r_comp.json()["runs"]
+    assert len(runs) == 2
+    assert all(r["status"] == "done" for r in runs)
+
+    r_prev = client.get("/projects/WEB-BENCH/runs/ransac_eigen_geom/preview")
+    assert r_prev.status_code == 200
+    prev = r_prev.json()
+    assert prev["points"]["count"] > 0
+    assert len(prev["walls"]) >= 4
+
+    r_dl = client.get("/projects/WEB-BENCH/runs/ransac_eigen_geom/download/output.ifc")
+    assert r_dl.status_code == 200
+    assert len(r_dl.content) > 100
+
+    bad_dl = client.get("/projects/WEB-BENCH/runs/ransac_eigen_geom/download/bad.exe")
+    assert bad_dl.status_code == 400
+
+
+def test_progress_reporter_monotonic_subranges() -> None:
+    events: list[tuple[float, str, str]] = []
+    root = ProgressReporter(lambda p, m, s: events.append((p, m, s)), default_stage="Root")
+    sub1 = root.subrange(10.0, 50.0, stage="Stage 2a")
+    sub1.report(50.0, "halfway")
+    # Attempting backward report must stay monotonic
+    sub1.report(10.0, "clamped")
+    sub2 = root.subrange(50.0, 100.0, stage="Stage 5")
+    sub2.report(100.0, "finished")
+
+    assert events[0] == (30.0, "halfway", "Stage 2a")
+    assert events[1] == (30.0, "clamped", "Stage 2a")
+    assert events[2] == (100.0, "finished", "Stage 5")
