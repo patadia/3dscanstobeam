@@ -65,8 +65,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--device",
         default=None,
-        choices=["cuda", "cpu"],
-        help="Force execution device for neural models (default: auto).",
+        metavar="DEV",
+        help="Execution device: auto, cuda, cuda:0, cuda:1, mps, or cpu (default: auto).",
+    )
+    p.add_argument(
+        "--max-vram-gb",
+        type=float,
+        default=None,
+        metavar="GB",
+        help="Override CUDA VRAM limit in GB (default: auto-detected from GPU & OS headroom).",
+    )
+    p.add_argument(
+        "--no-auto-gpu",
+        action="store_true",
+        help="Disable automatic GPU tier scaling and use static config parameters.",
     )
     p.add_argument(
         "--out-dir",
@@ -103,6 +115,8 @@ def run_pipeline(
     coordinate_mode: Literal["local_shifted", "world_restored"] = "local_shifted",
     model_id: str | None = None,
     device: str | None = None,
+    max_vram_gb: float | None = None,
+    auto_tune_gpu: bool | None = None,
 ) -> dict[str, object]:
     """Run a single-model Scan-to-BIM pipeline and return its summary dict."""
     from scan2bim.pipeline import run_scan2bim_pipeline
@@ -116,33 +130,63 @@ def run_pipeline(
         coordinate_mode=coordinate_mode,
         model_id=model_id,
         device=device,
+        max_vram_gb=max_vram_gb,
+        auto_tune_gpu=auto_tune_gpu,
         progress_callback=make_cli_reporter(logger),
     )
 
 
-def _print_models() -> None:
+def _print_models(device: str | None = None, max_vram_gb: float | None = None) -> None:
+    from scan2bim.config import SemanticsConfig
+    from scan2bim.hardware import detect_compute_profile, resolve_adaptive_semantics_plan
     from scan2bim.semantics.registry import list_models_status
 
+    profile = detect_compute_profile(device)
+    base_cfg = SemanticsConfig(
+        max_vram_gb=max_vram_gb if max_vram_gb is not None else "auto",
+    )
+    print(
+        f"\nDetected Hardware: {profile.gpu_name} | device={profile.device_str} "
+        f"| tier={profile.vram_tier}"
+    )
+    if profile.device_type == "cuda":
+        cc = profile.compute_capability or (0, 0)
+        print(
+            f"  VRAM: {profile.free_vram_gb:.2f} GB free / {profile.total_vram_gb:.2f} GB total "
+            f"| Recommended cap: {profile.recommended_vram_cap_gb:.2f} GB | SM {cc[0]}.{cc[1]}"
+        )
+
     print("\nRegistered Scan-to-BIM Segmentation Models:")
-    print("-" * 78)
+    print("-" * 88)
     for st in list_models_status():
         s = st.spec
         avail = "ready" if st.available else "missing-pkg"
         cache = "cached" if st.cached else "auto-download"
+        plan = resolve_adaptive_semantics_plan(base_cfg, profile, preset=s.checkpoint_or_preset)
+        budget_info = (
+            f"pts={plan.ptv3_max_points_per_pass:,}, tile={plan.ptv3_tile_size_m:.0f}m"
+            if s.backend in ("ptv3_foundation", "hybrid_ptv3_superpoint")
+            else (
+                f"pts={plan.s3dis_max_points_per_pass:,}, tile={plan.s3dis_tile_size_m:.1f}m"
+                if s.backend == "pure_pytorch_s3dis"
+                else "CPU geometric"
+            )
+        )
         print(
-            f"  {s.model_id:<26} | {s.family:<22} | {s.taxonomy:<12} | {avail} ({cache})"
+            f"  {s.model_id:<26} | {s.family:<22} | {s.taxonomy:<12} "
+            f"| {avail} ({cache}) | {budget_info}"
         )
         print(f"      {s.display_name} - {s.reference}")
         if st.reason:
             print(f"      Note: {st.reason}")
-    print("-" * 78)
+    print("-" * 88)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
 
     if args.list_models:
-        _print_models()
+        _print_models(device=args.device, max_vram_gb=args.max_vram_gb)
         return 0
 
     if not args.e57:
@@ -181,6 +225,8 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config,
             coordinate_mode=args.coordinate_mode,  # type: ignore[arg-type]
             device=args.device,
+            max_vram_gb=args.max_vram_gb,
+            auto_tune_gpu=False if args.no_auto_gpu else None,
             resume=args.resume,
             progress_callback=make_cli_reporter(logger),
         )
@@ -226,6 +272,8 @@ def main(argv: list[str] | None = None) -> int:
         coordinate_mode=args.coordinate_mode,  # type: ignore[arg-type]
         model_id=args.model,
         device=args.device,
+        max_vram_gb=args.max_vram_gb,
+        auto_tune_gpu=False if args.no_auto_gpu else None,
     )
 
     print("\n" + "=" * 60)

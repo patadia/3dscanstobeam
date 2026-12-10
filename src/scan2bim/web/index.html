@@ -27,6 +27,7 @@
           <input id="projectIdInput" type="text" value="BENCH-001" style="width: 110px;" />
         </div>
         <button id="refreshBtn" class="btn btn-sm" type="button">Refresh</button>
+        <span id="hardwarePill" class="hw-pill" title="Detected compute hardware">GPU: Probing...</span>
         <button id="openLogsBtn" class="btn btn-sm" type="button">Logs (<span id="logsCountPill">0</span>)</button>
         <span id="statusPill" class="status-pill">Idle</span>
       </div>
@@ -70,6 +71,19 @@
             <button id="selectTrioBtn" class="btn btn-sm" type="button">Select Trio</button>
           </div>
           <div id="modelList" class="model-list"></div>
+          <div class="hw-controls-row">
+            <div class="field-inline" style="flex: 1;">
+              <label for="deviceSelect">Device</label>
+              <select id="deviceSelect" style="width: 100%;">
+                <option value="auto">Auto (Best GPU)</option>
+                <option value="cpu">CPU Only</option>
+              </select>
+            </div>
+            <div class="field-inline" style="width: 96px;">
+              <label for="vramCapInput">VRAM GB</label>
+              <input id="vramCapInput" type="number" step="0.25" min="1" placeholder="Auto" style="width: 100%;" />
+            </div>
+          </div>
           <div style="display: flex; gap: 6px; margin-top: 4px;">
             <button id="runBenchmarkBtn" class="btn btn-primary" style="flex: 1;" type="button">
               Run / Compare Selected

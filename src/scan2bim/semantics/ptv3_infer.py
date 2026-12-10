@@ -17,6 +17,11 @@ import torch
 from scipy.spatial import cKDTree
 
 from scan2bim.config import SemanticsConfig
+from scan2bim.hardware import (
+    GPUProfile,
+    detect_compute_profile,
+    resolve_adaptive_semantics_plan,
+)
 from scan2bim.progress import coerce_progress_reporter
 from scan2bim.schemas import PointCloudBatch
 from scan2bim.semantics.common import (
@@ -58,32 +63,35 @@ _PRESET_MAX_POINTS_45GB: dict[str, int] = {
 
 
 def _resolve_ptv3_device(device: str | None) -> torch.device:
-    dev_str = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    torch_device = torch.device(dev_str)
-    if torch_device.type == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError(f"Requested CUDA device {dev_str!r}, but CUDA is not available.")
-        if torch_device.index is None:
-            torch_device = torch.device("cuda", torch.cuda.current_device())
-    return torch_device
+    profile = detect_compute_profile(device)
+    return torch.device(profile.device_str)
 
 
 def _effective_ptv3_limits(
     preset: str,
     cfg: SemanticsConfig,
     is_cuda: bool,
+    profile: GPUProfile | None = None,
 ) -> tuple[int, int]:
     """Return `(max_points_per_pass, max_tiles_per_batch)` scaled safely for VRAM budget."""
     if not is_cuda:
         return int(cfg.ptv3_max_points_per_pass), int(cfg.ptv3_batch_max_tiles)
 
-    base_cap = _PRESET_MAX_POINTS_45GB.get(preset, int(cfg.ptv3_max_points_per_pass))
-    vram_scale = max(0.25, float(cfg.max_vram_gb) / 4.5)
-    scaled_cap = max(_MIN_OOM_RETRY_POINTS, int(base_cap * vram_scale))
-    effective_pts = min(int(cfg.ptv3_max_points_per_pass), scaled_cap)
-    # RoPE attention (utonia) pads patches across collated clouds; run 1 spatial chunk at a time.
-    effective_batch = 1 if preset.startswith("utonia") else int(cfg.ptv3_batch_max_tiles)
-    return effective_pts, max(1, effective_batch)
+    prof = profile or GPUProfile(
+        device_type="cuda",
+        device_str="cuda:0",
+        device_index=0,
+        gpu_name="Generic 6 GB CUDA",
+        compute_capability=(7, 5),
+        supports_fp16=True,
+        total_vram_gb=6.0,
+        free_vram_gb=5.0,
+        recommended_vram_cap_gb=4.5,
+        recommended_precision="fp16",
+        vram_tier="mid_6gb",
+    )
+    plan = resolve_adaptive_semantics_plan(cfg, prof, preset=preset)
+    return plan.ptv3_max_points_per_pass, plan.ptv3_batch_max_tiles
 
 
 def _split_points_spatially(
@@ -337,8 +345,6 @@ def infer_ptv3_tiled(
         )
     if cfg.ptv3_batch_max_tiles < 1:
         raise ValueError(f"ptv3_batch_max_tiles must be >= 1, got {cfg.ptv3_batch_max_tiles}.")
-    if cfg.max_vram_gb <= 0.0:
-        raise ValueError(f"max_vram_gb must be > 0, got {cfg.max_vram_gb}.")
 
     xyz = np.asarray(branch_a.xyz, dtype=np.float64)
     rgb = np.asarray(branch_a.rgb, dtype=np.float32)
@@ -357,14 +363,17 @@ def infer_ptv3_tiled(
         ) from exc
 
     t0 = time.perf_counter()
-    torch_device = _resolve_ptv3_device(device)
-    is_cuda = torch_device.type == "cuda"
-    precision = "fp16" if (is_cuda and cfg.use_fp16) else "fp32"
-    max_vram_bytes = int(cfg.max_vram_gb * (1024**3))
+    profile = detect_compute_profile(device)
+    plan = resolve_adaptive_semantics_plan(cfg, profile, preset=spec.checkpoint_or_preset)
+    torch_device = torch.device(plan.device_str)
+    is_cuda = profile.device_type == "cuda"
+    precision = plan.precision
+    vram_cap_gb = plan.vram_cap_gb
+    max_vram_bytes = int(vram_cap_gb * (1024**3))
 
     fraction_applied = False
-    dev_idx = torch_device.index if torch_device.index is not None else 0
-    if is_cuda:
+    dev_idx = profile.device_index if profile.device_index is not None else 0
+    if is_cuda and max_vram_bytes > 0:
         try:
             torch.cuda.empty_cache()
             _, total_bytes = torch.cuda.mem_get_info(dev_idx)
@@ -374,33 +383,35 @@ def infer_ptv3_tiled(
                     torch.cuda.set_per_process_memory_fraction(frac, dev_idx)
                     fraction_applied = True
                     logger.info(
-                        "CUDA memory cap set to %.2f GB (%.1f%% of %.2f GB on cuda:%d)",
-                        cfg.max_vram_gb,
+                        "Hardware profile: %s | CUDA cap=%.2f GB (%.1f%% of %.2f GB)",
+                        plan.notes,
+                        vram_cap_gb,
                         frac * 100.0,
                         total_bytes / (1024**3),
-                        dev_idx,
                     )
         except Exception as exc:
             logger.warning("Could not set per-process CUDA memory fraction cap: %s", exc)
 
-    effective_max_pts, effective_max_batch = _effective_ptv3_limits(
-        spec.checkpoint_or_preset, cfg, is_cuda
-    )
+    effective_max_pts = plan.ptv3_max_points_per_pass
+    effective_max_batch = plan.ptv3_batch_max_tiles
+    effective_tile_m = plan.ptv3_tile_size_m
+    effective_overlap_m = plan.ptv3_tile_overlap_m
     normals = ensure_branch_a_normals(branch_a, branch_b)
     rgb_u8_float = np.clip(rgb, 0.0, 1.0).astype(np.float32) * 255.0
 
-    reporter.report(5.0, f"[{spec.model_id}] Loading weights & warming kernels ({precision})...")
+    reporter.report(5.0, f"[{spec.model_id}] Loading weights ({plan.notes})...")
     logger.info(
-        "Loading PTv3 preset=%s head=%s on device=%s precision=%s "
-        "(tile=%.1fm, max_pts=%d, max_batch=%d, max_vram=%.2f GB)",
+        "Loading PTv3 preset=%s head=%s on device=%s (%s) precision=%s "
+        "(tile=%.1fm, max_pts=%d, max_batch=%d, cap=%.2f GB)",
         spec.checkpoint_or_preset,
         spec.head,
         torch_device,
+        profile.gpu_name,
         precision,
-        cfg.ptv3_tile_size_m,
+        effective_tile_m,
         effective_max_pts,
         effective_max_batch,
-        cfg.max_vram_gb,
+        vram_cap_gb,
     )
     model = ptv3.load(
         spec.checkpoint_or_preset,
@@ -420,7 +431,7 @@ def infer_ptv3_tiled(
     if is_cuda:
         torch.cuda.reset_peak_memory_stats(torch_device)
 
-    tiles = generate_xy_tiles(xyz[:, :2], cfg.ptv3_tile_size_m, cfg.ptv3_tile_overlap_m)
+    tiles = generate_xy_tiles(xyz[:, :2], effective_tile_m, effective_overlap_m)
     chunks: list[np.ndarray] = []
     for x0, x1, y0, y1 in tiles:
         mask = (
@@ -478,10 +489,10 @@ def infer_ptv3_tiled(
                 with contextlib.suppress(Exception):
                     torch.cuda.set_per_process_memory_fraction(1.0, dev_idx)
 
-    if is_cuda and peak_vram_bytes >= max_vram_bytes:
+    if is_cuda and max_vram_bytes > 0 and peak_vram_bytes >= max_vram_bytes:
         raise RuntimeError(
             f"Peak CUDA VRAM {peak_vram_bytes / (1024**3):.2f} GB exceeded "
-            f"{cfg.max_vram_gb:.2f} GB limit."
+            f"{vram_cap_gb:.2f} GB limit."
         )
 
     raw_probs_out = np.empty((n_pts, n_raw), dtype=np.float32)

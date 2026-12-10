@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class IngestConfig(BaseModel):
@@ -32,7 +32,8 @@ class SemanticsConfig(BaseModel):
     fallback_checkpoint: str = "randlanet.s3dis-area3.open3d"
     allow_fallback: bool = True
     use_fp16: bool = True
-    max_vram_gb: float = 4.5
+    auto_tune_gpu: bool = True
+    max_vram_gb: float | Literal["auto"] | None = "auto"
     tile_size_m: float = 4.0
     tile_overlap_m: float = 1.0
     batch_size: int = 1
@@ -46,6 +47,21 @@ class SemanticsConfig(BaseModel):
     superpoint_angle_deg: float = 12.0
     superpoint_plane_dist_m: float = 0.03
     superpoint_min_points: int = 12
+
+    @field_validator("max_vram_gb", mode="before")
+    @classmethod
+    def _validate_max_vram_gb(cls, value: Any) -> float | Literal["auto"] | None:
+        if value is None:
+            return "auto"
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in ("auto", ""):
+                return "auto"
+            value = float(norm)
+        fval = float(value)
+        if fval <= 0.0:
+            raise ValueError(f"max_vram_gb must be > 0 or 'auto', got {value}.")
+        return fval
 
 
 class GeometryConfig(BaseModel):

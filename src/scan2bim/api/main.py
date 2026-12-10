@@ -40,7 +40,9 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, 
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from scan2bim.config import load_config
 from scan2bim.export.viewer_exporter import build_preview_from_run_dir
+from scan2bim.hardware import detect_compute_profile, resolve_adaptive_semantics_plan
 from scan2bim.pipeline import run_multi_model_benchmark, run_scan2bim_pipeline
 from scan2bim.progress import (
     JobLogCollector,
@@ -48,7 +50,7 @@ from scan2bim.progress import (
     capture_job_logs,
     read_log_tail,
 )
-from scan2bim.semantics.registry import list_models_status, resolve_model_id
+from scan2bim.semantics.registry import MODEL_CATALOG, list_models_status, resolve_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +179,8 @@ def _run_pipeline(
     out_dir: Path,
     *,
     model_id: str | None = None,
+    device: str | None = None,
+    max_vram_gb: float | None = None,
 ) -> None:
     """Execute single-model Scan-to-BIM pipeline in background task."""
     existing = _job(project_id) or {}
@@ -204,6 +208,8 @@ def _run_pipeline(
                 out_dir=out_dir,
                 project_id=project_id,
                 model_id=model_id,
+                device=device,
+                max_vram_gb=max_vram_gb,
                 progress_callback=reporter,
                 capture_logs=False,
             )
@@ -240,6 +246,7 @@ def _run_benchmark_task(
     model_ids: list[str],
     *,
     device: str | None = None,
+    max_vram_gb: float | None = None,
 ) -> None:
     """Execute multi-model Scan-to-BIM benchmark in background task."""
     existing = _job(project_id) or {}
@@ -268,6 +275,7 @@ def _run_benchmark_task(
                 model_ids=model_ids,
                 project_id=project_id,
                 device=device,
+                max_vram_gb=max_vram_gb,
                 progress_callback=reporter,
                 capture_logs=False,
             )
@@ -328,6 +336,23 @@ async def serve_webapp() -> FileResponse:
     return FileResponse(index_path)
 
 
+@app.get("/api/system", summary="Inspect detected GPU/CPU hardware & adaptive VRAM plan")
+async def get_system_hardware(
+    device: str | None = Query(default=None, description="Optional device probe override"),
+    max_vram_gb: float | None = Query(default=None, gt=0.0, description="Optional VRAM limit (GB)"),
+) -> JSONResponse:
+    """Return active GPU/CPU profile and per-model adaptive tiling/point budgets."""
+    profile = detect_compute_profile(device)
+    cfg = load_config().semantics
+    if max_vram_gb is not None:
+        cfg = cfg.model_copy(update={"max_vram_gb": float(max_vram_gb)})
+    plans: dict[str, Any] = {}
+    for mid, spec in MODEL_CATALOG.items():
+        plan = resolve_adaptive_semantics_plan(cfg, profile, preset=spec.checkpoint_or_preset)
+        plans[mid] = plan.model_dump()
+    return JSONResponse(content={"hardware": profile.model_dump(), "plans": plans})
+
+
 @app.get("/api/models", summary="List registered segmentation models")
 async def get_models() -> JSONResponse:
     """Return every supported segmentation model with runtime/cache status."""
@@ -384,6 +409,8 @@ async def upload_e57(
     file: UploadFile,
     background_tasks: BackgroundTasks,
     model_id: str | None = Query(default=None, description="Optional segmentation model ID"),
+    device: str | None = Query(default=None, description="Device override (auto|cuda|cuda:0|cpu)"),
+    max_vram_gb: float | None = Query(default=None, gt=0.0, description="VRAM limit in GB"),
 ) -> JSONResponse:
     """Accept an *.e57* multipart upload, save it to disk, and run the pipeline asynchronously."""
     _validate_slug(project_id, "project_id")
@@ -415,7 +442,15 @@ async def upload_e57(
             "collector": collector,
         },
     )
-    background_tasks.add_task(_run_pipeline, project_id, e57_path, out_dir, model_id=model_id)
+    background_tasks.add_task(
+        _run_pipeline,
+        project_id,
+        e57_path,
+        out_dir,
+        model_id=model_id,
+        device=device,
+        max_vram_gb=max_vram_gb,
+    )
 
     return JSONResponse(
         status_code=202,
@@ -437,10 +472,13 @@ async def start_benchmark(
         Form(description="Workspace relative sample/*.e57 path"),
     ] = None,
     device: Annotated[str | None, Form()] = None,
+    max_vram_gb: Annotated[float | None, Form()] = None,
     file: Annotated[UploadFile | None, File()] = None,
 ) -> JSONResponse:
     """Start a multi-model benchmark sharing Stage 1a/1b preprocessing across models."""
     _validate_slug(project_id, "project_id")
+    if max_vram_gb is not None and max_vram_gb <= 0.0:
+        raise HTTPException(status_code=400, detail="max_vram_gb must be > 0.")
 
     raw_ids = [m.strip() for m in model_ids.split(",") if m.strip()]
     if not raw_ids:
@@ -496,6 +534,7 @@ async def start_benchmark(
         out_dir,
         resolved_ids,
         device=device or None,
+        max_vram_gb=max_vram_gb,
     )
     return JSONResponse(
         status_code=202,

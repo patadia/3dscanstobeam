@@ -239,6 +239,18 @@ def test_api_webapp_models_benchmark_and_preview(
     assert "Scan2BIM Segmentation Lab" in r_home.text
     assert "progressBarFill" in r_home.text
     assert "processLogBox" in r_home.text
+    assert "hardwarePill" in r_home.text
+    assert "deviceSelect" in r_home.text
+
+    r_sys = client.get("/api/system")
+    assert r_sys.status_code == 200
+    sys_json = r_sys.json()
+    assert "hardware" in sys_json and "plans" in sys_json
+    assert "sonata_scannet20" in sys_json["plans"]
+
+    r_sys_cpu = client.get("/api/system?device=cpu")
+    assert r_sys_cpu.status_code == 200
+    assert r_sys_cpu.json()["hardware"]["device_type"] == "cpu"
 
     r_models = client.get("/api/models")
     assert r_models.status_code == 200

@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b1018;
   --panel: #121926;
   --panel-alt: #182233;
@@ -16,6 +17,40 @@
 }
 
 * { box-sizing: border-box; }
+
+/* Slim dark-themed scrollbars for Chromium/WebKit and Firefox */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(139, 155, 180, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.55);
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: rgba(56, 189, 248, 0.85);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(139, 155, 180, 0.32) transparent;
+  }
+}
 html, body {
   margin: 0;
   padding: 0;
@@ -145,6 +180,24 @@ select option {
 .status-pill.running { border-color: var(--warning); color: var(--warning); }
 .status-pill.done { border-color: var(--success); color: var(--success); }
 .status-pill.failed { border-color: var(--error); color: var(--error); }
+
+.hw-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.hw-controls-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 2px;
+}
 
 .workspace {
   display: grid;
@@ -336,7 +389,9 @@ select option {
   align-items: center;
   gap: 6px;
   overflow-x: auto;
+  padding-bottom: 2px;
 }
+.run-switcher::-webkit-scrollbar { height: 4px; }
 
 .run-pill {
   padding: 4px 10px;

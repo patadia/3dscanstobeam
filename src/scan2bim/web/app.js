@@ -16,6 +16,8 @@ const state = {
   models: [],
   samples: [],
   projects: [],
+  hardware: null,
+  hardwarePlans: {},
   selectedModelIds: new Set(["sonata_scannet20", "ptv1_s3dis", "ransac_eigen_geom"]),
   activeProjectId: null,
   comparison: null,
@@ -33,6 +35,9 @@ const els = {
   projectIdInput: document.getElementById("projectIdInput"),
   refreshBtn: document.getElementById("refreshBtn"),
   openLogsBtn: document.getElementById("openLogsBtn"),
+  hardwarePill: document.getElementById("hardwarePill"),
+  deviceSelect: document.getElementById("deviceSelect"),
+  vramCapInput: document.getElementById("vramCapInput"),
   logsCountPill: document.getElementById("logsCountPill"),
   logsTabBadge: document.getElementById("logsTabBadge"),
   statusPill: document.getElementById("statusPill"),
@@ -625,12 +630,49 @@ async function loadProject(projectId) {
   }
 }
 
+function renderHardwareInfo(sysData) {
+  const hw = sysData?.hardware;
+  state.hardware = hw || null;
+  state.hardwarePlans = sysData?.plans || {};
+  if (!hw) return;
+
+  if (els.hardwarePill) {
+    if (hw.device_type === "cuda") {
+      const cc = Array.isArray(hw.compute_capability) ? `SM ${hw.compute_capability[0]}.${hw.compute_capability[1]}` : "CUDA";
+      els.hardwarePill.textContent = `GPU: ${hw.gpu_name} · ${hw.recommended_vram_cap_gb}/${hw.total_vram_gb} GB (${cc})`;
+    } else if (hw.device_type === "mps") {
+      els.hardwarePill.textContent = "GPU: Apple Silicon (MPS)";
+    } else {
+      els.hardwarePill.textContent = "Compute: CPU Mode";
+    }
+  }
+
+  if (els.deviceSelect) {
+    const prev = els.deviceSelect.value || "auto";
+    const opts = ['<option value="auto">Auto (Best GPU)</option>'];
+    for (const d of (hw.available_devices || [])) {
+      opts.push(`<option value="${d.device_str}">${d.device_str}: ${d.name} (${d.free_vram_gb}/${d.total_vram_gb} GB)</option>`);
+    }
+    opts.push('<option value="cpu">CPU Only</option>');
+    els.deviceSelect.innerHTML = opts.join("");
+    if ([...els.deviceSelect.options].some((o) => o.value === prev)) {
+      els.deviceSelect.value = prev;
+    }
+  }
+
+  if (els.vramCapInput && hw.device_type === "cuda") {
+    els.vramCapInput.placeholder = `${hw.recommended_vram_cap_gb} (Auto)`;
+  }
+}
+
 async function refreshMetadata() {
   setStatus("running", "Refreshing models & project catalog...", { stage: "Sync", pct: 35, log: true });
-  const [mData, sData] = await Promise.all([
+  const [mData, sData, sysData] = await Promise.all([
     fetchJson("/api/models"),
     fetchJson("/api/samples"),
+    fetchJson("/api/system").catch(() => null),
   ]);
+  if (sysData) renderHardwareInfo(sysData);
   state.models = mData.models || [];
   state.samples = sData.samples || [];
   state.projects = sData.projects || [];
@@ -714,6 +756,13 @@ els.runBenchmarkBtn.addEventListener("click", async () => {
   const projectId = (els.projectIdInput.value || "BENCH-001").trim();
   const fd = new FormData();
   fd.append("model_ids", models.join(","));
+  if (els.deviceSelect && els.deviceSelect.value && els.deviceSelect.value !== "auto") {
+    fd.append("device", els.deviceSelect.value);
+  }
+  const vramVal = els.vramCapInput ? els.vramCapInput.value.trim() : "";
+  if (vramVal) {
+    fd.append("max_vram_gb", vramVal);
+  }
   const file = els.e57FileInput.files[0];
   if (file) {
     fd.append("file", file);

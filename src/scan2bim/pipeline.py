@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from scan2bim.config import load_config
+from scan2bim.config import PipelineConfig, load_config
 from scan2bim.export.dxf_exporter import export_dxf
 from scan2bim.export.ifc_exporter import export_ifc4
 from scan2bim.export.revit_json import build_revit_payload, export_revit_json
@@ -19,6 +19,7 @@ from scan2bim.export.viewer_exporter import export_viewer_preview
 from scan2bim.geometry.corner_graph import build_corner_graph_and_snap
 from scan2bim.geometry.storey_detector import detect_storeys, trim_storey_slab_bands
 from scan2bim.geometry.wall_extractor import extract_walls_for_storey
+from scan2bim.hardware import detect_compute_profile, resolve_adaptive_semantics_plan
 from scan2bim.ingest.e57_loader import load_e57, save_shift_metadata
 from scan2bim.openings.door_detector import detect_doors
 from scan2bim.preprocess.dual_branch import build_dual_branches
@@ -44,6 +45,22 @@ def _class_share_pct(hist: dict[str, int], total: int, *names: str) -> float:
     return round(100.0 * sum(hist.get(name, 0) for name in names) / float(total), 2)
 
 
+def _apply_semantics_overrides(
+    cfg: PipelineConfig,
+    *,
+    max_vram_gb: float | None = None,
+    auto_tune_gpu: bool | None = None,
+) -> PipelineConfig:
+    updates: dict[str, Any] = {}
+    if max_vram_gb is not None:
+        updates["max_vram_gb"] = float(max_vram_gb)
+    if auto_tune_gpu is not None:
+        updates["auto_tune_gpu"] = bool(auto_tune_gpu)
+    if not updates:
+        return cfg
+    return cfg.model_copy(update={"semantics": cfg.semantics.model_copy(update=updates)})
+
+
 def run_scan2bim_pipeline(
     e57_path: str | Path,
     out_dir: str | Path,
@@ -52,6 +69,8 @@ def run_scan2bim_pipeline(
     coordinate_mode: Literal["local_shifted", "world_restored"] = "local_shifted",
     model_id: str | None = None,
     device: str | None = None,
+    max_vram_gb: float | None = None,
+    auto_tune_gpu: bool | None = None,
     progress_callback: Any | None = None,
     precomputed_ingest: IngestedScan | None = None,
     precomputed_dual: DualBranchResult | None = None,
@@ -72,6 +91,8 @@ def run_scan2bim_pipeline(
             coordinate_mode=coordinate_mode,
             model_id=model_id,
             device=device,
+            max_vram_gb=max_vram_gb,
+            auto_tune_gpu=auto_tune_gpu,
             progress_callback=progress_callback,
             precomputed_ingest=precomputed_ingest,
             precomputed_dual=precomputed_dual,
@@ -87,6 +108,8 @@ def _execute_scan2bim_pipeline(
     coordinate_mode: Literal["local_shifted", "world_restored"],
     model_id: str | None,
     device: str | None,
+    max_vram_gb: float | None,
+    auto_tune_gpu: bool | None,
     progress_callback: Any | None,
     precomputed_ingest: IngestedScan | None,
     precomputed_dual: DualBranchResult | None,
@@ -119,7 +142,11 @@ def _execute_scan2bim_pipeline(
         }
     )
 
-    cfg = load_config(config_path)
+    cfg = _apply_semantics_overrides(
+        load_config(config_path),
+        max_vram_gb=max_vram_gb,
+        auto_tune_gpu=auto_tune_gpu,
+    )
     chosen_model_id = resolve_model_id(model_id or cfg.semantics.model_id)
     spec = get_model_spec(chosen_model_id)
     t0 = time.perf_counter()
@@ -185,18 +212,26 @@ def _execute_scan2bim_pipeline(
     )
 
     # Stage 2a: Semantic inference via configured model
+    hw_profile = detect_compute_profile(device)
+    hw_plan = resolve_adaptive_semantics_plan(
+        cfg.semantics,
+        hw_profile,
+        preset=spec.checkpoint_or_preset,
+    )
     s2a_rep = reporter.subrange(*weights["s2a"], stage=f"Stage 2a: {spec.display_name}")
-    s2a_rep.report(0.0, f"Running {spec.display_name} semantic inference...")
+    s2a_rep.report(0.0, f"Running {spec.display_name} semantic inference ({hw_plan.notes})...")
     tile_m = (
-        cfg.semantics.ptv3_tile_size_m
+        hw_plan.ptv3_tile_size_m
         if spec.backend in ("ptv3_foundation", "hybrid_ptv3_superpoint")
-        else cfg.semantics.tile_size_m
+        else hw_plan.s3dis_tile_size_m
     )
     logger.info(
-        "[%s] Stage 2a  Semantic inference model=%s (tile %.1f m)",
+        "[%s] Stage 2a  Semantic inference model=%s (device=%s tile=%.1f m, cap=%.2f GB)",
         project_id,
         spec.model_id,
+        hw_plan.device_str,
         tile_m,
+        hw_plan.vram_cap_gb,
     )
     if chosen_model_id == "ptv1_s3dis":
         infer_result = infer_s3dis_tiled(
@@ -476,6 +511,8 @@ def run_multi_model_benchmark(
     config_path: str | Path | None = None,
     coordinate_mode: Literal["local_shifted", "world_restored"] = "local_shifted",
     device: str | None = None,
+    max_vram_gb: float | None = None,
+    auto_tune_gpu: bool | None = None,
     resume: bool = False,
     progress_callback: Any | None = None,
     capture_logs: bool = True,
@@ -495,6 +532,8 @@ def run_multi_model_benchmark(
             config_path=config_path,
             coordinate_mode=coordinate_mode,
             device=device,
+            max_vram_gb=max_vram_gb,
+            auto_tune_gpu=auto_tune_gpu,
             resume=resume,
             progress_callback=progress_callback,
         )
@@ -509,6 +548,8 @@ def _execute_multi_model_benchmark(
     config_path: str | Path | None,
     coordinate_mode: Literal["local_shifted", "world_restored"],
     device: str | None,
+    max_vram_gb: float | None,
+    auto_tune_gpu: bool | None,
     resume: bool,
     progress_callback: Any | None,
 ) -> dict[str, Any]:
@@ -517,7 +558,12 @@ def _execute_multi_model_benchmark(
     if not resolved_ids:
         raise ValueError("model_ids must contain at least one model.")
 
-    cfg = load_config(config_path)
+    cfg = _apply_semantics_overrides(
+        load_config(config_path),
+        max_vram_gb=max_vram_gb,
+        auto_tune_gpu=auto_tune_gpu,
+    )
+    hw_profile = detect_compute_profile(device)
     t0 = time.perf_counter()
 
     cached_by_id: dict[str, dict[str, Any]] = {}
@@ -599,6 +645,8 @@ def _execute_multi_model_benchmark(
                     coordinate_mode=coordinate_mode,
                     model_id=mid,
                     device=device,
+                    max_vram_gb=max_vram_gb,
+                    auto_tune_gpu=auto_tune_gpu,
                     progress_callback=m_rep,
                     precomputed_ingest=ingested,
                     precomputed_dual=dual,
@@ -626,6 +674,7 @@ def _execute_multi_model_benchmark(
         "project_id": project_id,
         "e57_file": str(e57_path),
         "elapsed_s": round(total_elapsed, 2),
+        "hardware": hw_profile.model_dump(),
         "point_count_raw": raw_cnt,
         "branch_a_points": a_cnt,
         "branch_b_points": b_cnt,

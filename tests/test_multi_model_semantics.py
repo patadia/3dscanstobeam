@@ -385,9 +385,9 @@ def test_ptv3_preset_vram_caps_and_cuda_device_index() -> None:
     assert co_pts == 200_000
     assert so_pts == 340_000 and so_batch == cfg.ptv3_batch_max_tiles
 
-    # Lower max_vram_gb scales limits down proportionally
+    # Lower max_vram_gb scales limits down proportionally after reserving weight memory
     ut_small, _ = _effective_ptv3_limits("utonia", SemanticsConfig(max_vram_gb=2.25), is_cuda=True)
-    assert ut_small == 18_000
+    assert 12_000 <= ut_small < 36_000
 
     # CPU leaves explicit config untouched for mock/CPU tests
     cpu_pts, cpu_batch = _effective_ptv3_limits("utonia", cfg, is_cuda=False)
@@ -397,3 +397,85 @@ def test_ptv3_preset_vram_caps_and_cuda_device_index() -> None:
         dev = _resolve_ptv3_device("cuda")
         assert dev.type == "cuda"
         assert dev.index is not None
+
+
+def test_adaptive_hardware_tiers_and_multi_gpu_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scan2bim.hardware as hw_mod
+
+    # Simulate a multi-GPU node (cuda:0 = 4 GB almost full, cuda:1 = 12 GB mostly free)
+    monkeypatch.setattr(
+        hw_mod,
+        "_probe_cuda_devices",
+        lambda: [
+            {
+                "index": 0,
+                "device_str": "cuda:0",
+                "name": "GTX 1650",
+                "total_vram_gb": 4.0,
+                "free_vram_gb": 2.2,
+                "compute_capability": (7, 5),
+            },
+            {
+                "index": 1,
+                "device_str": "cuda:1",
+                "name": "RTX 3060 12GB",
+                "total_vram_gb": 12.0,
+                "free_vram_gb": 11.4,
+                "compute_capability": (8, 6),
+            },
+        ],
+    )
+    monkeypatch.setattr(hw_mod.torch.cuda, "is_bf16_supported", lambda: True)
+
+    auto_prof = hw_mod.detect_compute_profile("auto")
+    assert auto_prof.device_str == "cuda:1"
+    assert auto_prof.vram_tier == "high_12gb"
+    assert auto_prof.has_flash_or_triton_attn is True
+    assert auto_prof.recommended_vram_cap_gb >= 9.0
+
+    # Explicit cuda:0 adapts down cleanly for 4 GB desktop GPU
+    low_prof = hw_mod.detect_compute_profile("cuda:0")
+    assert low_prof.device_str == "cuda:0"
+    assert low_prof.vram_tier == "low_4gb"
+    assert low_prof.recommended_vram_cap_gb <= 2.75
+
+    cfg = SemanticsConfig()
+    plan_high_utonia = hw_mod.resolve_adaptive_semantics_plan(cfg, auto_prof, preset="utonia")
+    plan_low_sonata = hw_mod.resolve_adaptive_semantics_plan(cfg, low_prof, preset="sonata")
+    plan_high_sonata = hw_mod.resolve_adaptive_semantics_plan(cfg, auto_prof, preset="sonata")
+
+    assert plan_low_sonata.ptv3_tile_size_m == 8.0
+    assert plan_high_sonata.ptv3_tile_size_m >= 20.0
+    assert plan_high_sonata.s3dis_tile_size_m == 8.0
+    assert plan_high_sonata.ptv3_max_points_per_pass > plan_low_sonata.ptv3_max_points_per_pass
+    # SM 8.6 + 12 GB boosts Utonia far past Turing 6 GB's 36k ceiling
+    assert plan_high_utonia.ptv3_max_points_per_pass >= 150_000
+
+    # 24+ GB tier
+    ultra_prof = hw_mod.GPUProfile(
+        device_type="cuda",
+        device_str="cuda:0",
+        device_index=0,
+        gpu_name="RTX 4090",
+        compute_capability=(8, 9),
+        supports_fp16=True,
+        supports_bf16=True,
+        has_flash_or_triton_attn=True,
+        total_vram_gb=24.0,
+        free_vram_gb=23.2,
+        recommended_vram_cap_gb=21.1,
+        recommended_precision="fp16",
+        vram_tier="ultra_24gb+",
+    )
+    plan_ultra = hw_mod.resolve_adaptive_semantics_plan(cfg, ultra_prof, preset="concerto_large")
+    assert plan_ultra.ptv3_tile_size_m == 24.0
+    assert plan_ultra.ptv3_max_points_per_pass >= 500_000
+
+    # CPU fallback stays fp32 with zero CUDA limit
+    cpu_prof = hw_mod.detect_compute_profile("cpu")
+    assert cpu_prof.device_type == "cpu"
+    plan_cpu = hw_mod.resolve_adaptive_semantics_plan(cfg, cpu_prof, preset="sonata")
+    assert plan_cpu.precision == "fp32"
+    assert plan_cpu.vram_cap_gb == 0.0

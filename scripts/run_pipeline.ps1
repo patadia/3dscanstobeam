@@ -18,6 +18,8 @@ param(
     [string]$CompareModels = "",
     [switch]$AllModels,
     [string]$Device = "",
+    [string]$MaxVramGb = "",
+    [switch]$NoAutoGpu,
     [ValidateSet("local_shifted", "world_restored")]
     [string]$CoordinateMode = "local_shifted"
 )
@@ -43,6 +45,8 @@ if ($ModelId -ne "") { $ArgsList += @("--model", $ModelId) }
 if ($CompareModels -ne "") { $ArgsList += @("--compare-models", $CompareModels) }
 if ($AllModels) { $ArgsList += @("--all-models") }
 if ($Device -ne "") { $ArgsList += @("--device", $Device) }
+if ($MaxVramGb -ne "") { $ArgsList += @("--max-vram-gb", $MaxVramGb) }
+if ($NoAutoGpu) { $ArgsList += @("--no-auto-gpu") }
 
 & $VenvPython @ArgsList
 exit $LASTEXITCODE

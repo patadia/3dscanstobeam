@@ -1,5 +1,5 @@
 # Scan-to-BIM Pipeline Configuration
-# Tuned for survey-grade accuracy (+-2.0 cm) and 6-8 GB GPU VRAM (RTX 2060 6 GB safe defaults)
+# Auto-adapts GPU VRAM, tile sizing, and point budgets across any CUDA GPU (4 GB - 24+ GB) or CPU
 
 ingest:
   expected_units: "meters"
@@ -22,11 +22,12 @@ semantics:
   fallback_checkpoint: "randlanet.s3dis-area3.open3d"
   allow_fallback: true
   use_fp16: true
-  max_vram_gb: 4.5             # Hard CUDA VRAM ceiling (4.5 GB safe on 6 GB RTX 2060 WDDM)
-  tile_size_m: 4.0             # 4.0 m safe for quadratic k-NN S3DIS models (PTv1/RandLA-Net)
+  auto_tune_gpu: true          # Automatically detects GPU VRAM & SM arch (4GB-24GB+) or CPU
+  max_vram_gb: "auto"          # "auto" (OS-safe VRAM reserve) or explicit GB float (e.g. 4.5)
+  tile_size_m: 4.0             # Baseline S3DIS tile width (auto-scaled 3.5m..8.0m by GPU tier)
   tile_overlap_m: 1.0
   batch_size: 1
-  ptv3_tile_size_m: 12.0       # Room-scale tiling for sparse-voxel PTv3 models
+  ptv3_tile_size_m: 12.0       # Baseline PTv3 tile width (auto-scaled 8m..24m by GPU tier)
   ptv3_tile_overlap_m: 1.5
   ptv3_max_points_per_pass: 380000
   ptv3_batch_max_tiles: 6

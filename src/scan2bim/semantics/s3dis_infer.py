@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from scipy.spatial import cKDTree
 
 from scan2bim.config import SemanticsConfig
+from scan2bim.hardware import detect_compute_profile, resolve_adaptive_semantics_plan
 from scan2bim.progress import coerce_progress_reporter
 from scan2bim.schemas import PointCloudBatch
 from scan2bim.semantics.common import compute_class_histogram, generate_xy_tiles
@@ -1023,6 +1024,12 @@ def _infer_with_checkpoint(
     ckpt_spec: str,
     torch_device: torch.device,
     progress_callback: Any | None = None,
+    *,
+    tile_size_m: float | None = None,
+    tile_overlap_m: float | None = None,
+    max_points_per_pass: int | None = None,
+    vram_cap_gb: float = 5.5,
+    reported_device: str | None = None,
 ) -> InferenceResult:
     """Load a checkpoint and run spatial XY tiled inference across Branch A."""
     reporter = coerce_progress_reporter(progress_callback, default_stage="Stage 2a: Semantics")
@@ -1042,7 +1049,14 @@ def _infer_with_checkpoint(
     rgb = np.asarray(branch_a.rgb, dtype=np.float32)
     n_pts = len(xyz)
 
-    tiles = _generate_xy_tiles(xyz[:, :2], cfg.tile_size_m, cfg.tile_overlap_m)
+    eff_tile_m = float(tile_size_m if tile_size_m is not None else cfg.tile_size_m)
+    eff_ov_m = float(tile_overlap_m if tile_overlap_m is not None else cfg.tile_overlap_m)
+    eff_pts_cap = int(
+        min(MAX_POINTS_PER_PASS, max_points_per_pass)
+        if MAX_POINTS_PER_PASS != 45_000 and max_points_per_pass is not None
+        else (max_points_per_pass if max_points_per_pass is not None else MAX_POINTS_PER_PASS)
+    )
+    tiles = _generate_xy_tiles(xyz[:, :2], eff_tile_m, eff_ov_m)
     prob_sum = np.zeros((n_pts, NUM_S3DIS_CLASSES), dtype=np.float64)
     visit_count = np.zeros(n_pts, dtype=np.int32)
     executed_tiles = 0
@@ -1067,11 +1081,11 @@ def _infer_with_checkpoint(
                 continue
 
             executed_tiles += 1
-            if len(tile_idx) > MAX_POINTS_PER_PASS:
+            if len(tile_idx) > eff_pts_cap:
                 shuffled = tile_idx[rng.permutation(len(tile_idx))]
                 chunks = [
-                    shuffled[s : s + MAX_POINTS_PER_PASS]
-                    for s in range(0, len(shuffled), MAX_POINTS_PER_PASS)
+                    shuffled[s : s + eff_pts_cap]
+                    for s in range(0, len(shuffled), eff_pts_cap)
                 ]
             else:
                 chunks = [tile_idx]
@@ -1098,11 +1112,11 @@ def _infer_with_checkpoint(
         if is_cuda:
             torch.cuda.empty_cache()
 
-    max_vram_bytes = int(cfg.max_vram_gb * (1024**3))
-    if is_cuda and peak_vram_bytes >= max_vram_bytes:
+    max_vram_bytes = int(vram_cap_gb * (1024**3))
+    if is_cuda and max_vram_bytes > 0 and peak_vram_bytes >= max_vram_bytes:
         raise RuntimeError(
             f"Peak CUDA VRAM {peak_vram_bytes / (1024**3):.2f} GB exceeded "
-            f"{cfg.max_vram_gb:.2f} GB limit."
+            f"{vram_cap_gb:.2f} GB limit."
         )
 
     probs_out = np.empty((n_pts, NUM_S3DIS_CLASSES), dtype=np.float32)
@@ -1138,7 +1152,7 @@ def _infer_with_checkpoint(
         branch_a=updated_a,
         backend=arch,
         checkpoint=resolved_ckpt,
-        device=str(torch_device),
+        device=reported_device or str(torch_device),
         tile_count=executed_tiles,
         peak_vram_bytes=peak_vram_bytes,
         model_id=resolved_mid,
@@ -1178,14 +1192,36 @@ def infer_s3dis_tiled(
     if rgb.shape != (len(xyz), 3):
         raise ValueError(f"branch_a.rgb shape {rgb.shape} does not match ({len(xyz)}, 3).")
 
-    dev_str = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    torch_device = torch.device(dev_str)
-    if torch_device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError(f"Requested CUDA device {dev_str!r}, but CUDA is not available.")
+    profile = detect_compute_profile(device)
+    plan = resolve_adaptive_semantics_plan(cfg, profile, preset="s3dis")
+    torch_device = torch.device(plan.device_str)
+    reported_device = (
+        "cuda" if (device == "cuda" and profile.device_type == "cuda") else plan.device_str
+    )
+    s3_kwargs: dict[str, Any] = {
+        "tile_size_m": plan.s3dis_tile_size_m,
+        "tile_overlap_m": plan.s3dis_tile_overlap_m,
+        "max_points_per_pass": plan.s3dis_max_points_per_pass,
+        "vram_cap_gb": plan.vram_cap_gb if plan.vram_cap_gb > 0 else 5.5,
+        "reported_device": reported_device,
+    }
+    if profile.device_type == "cuda":
+        logger.info(
+            "S3DIS adaptive hardware plan: %s | tile=%.1fm, max_pts=%d, cap=%.2f GB",
+            plan.notes,
+            plan.s3dis_tile_size_m,
+            plan.s3dis_max_points_per_pass,
+            plan.vram_cap_gb,
+        )
 
     if checkpoint is not None:
         return _infer_with_checkpoint(
-            branch_a, cfg, checkpoint, torch_device, progress_callback=progress_callback
+            branch_a,
+            cfg,
+            checkpoint,
+            torch_device,
+            progress_callback=progress_callback,
+            **s3_kwargs,
         )
 
     try:
@@ -1195,6 +1231,7 @@ def infer_s3dis_tiled(
             cfg.primary_checkpoint,
             torch_device,
             progress_callback=progress_callback,
+            **s3_kwargs,
         )
     except Exception as exc:
         logger.warning(
@@ -1209,4 +1246,5 @@ def infer_s3dis_tiled(
             cfg.fallback_checkpoint,
             torch_device,
             progress_callback=progress_callback,
+            **s3_kwargs,
         )
